@@ -2,7 +2,7 @@ class Knopher < Formula
   desc "Zero-dependency local CLI for OKF v0.3 Markdown knowledge bundles"
   homepage "https://github.com/georgebuilds/knopher"
   url "https://github.com/georgebuilds/knopher/archive/refs/tags/v0.1.0.tar.gz"
-  sha256 "REPLACE_WITH_TAG_TARBALL_SHA256"
+  sha256 "89e3b07d628d1ed5ffadc7b2e21359df7f33af83a1b10b69423a081dce6786d6"
   license "MIT"
 
   depends_on "go" => :build
@@ -34,7 +34,8 @@ class Knopher < Formula
       Recognized customer orders.
     MD
 
-    system bin/"knopher", "--root", testpath, "validate"
+    system bin/"knopher", "--root", testpath, "validate", "--strict"
     assert_match "orders.md", shell_output("#{bin}/knp --root #{testpath} search orders")
+    assert_match "knp #{version}", shell_output("#{bin}/knp --version")
   end
 end
