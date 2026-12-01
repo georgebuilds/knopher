@@ -1,0 +1,105 @@
+# Knopher (`knp`)
+
+Knopher is a zero-dependency, zero-CGO Go CLI for searching, reading, traversing, and validating [Open Knowledge Format (OKF) v0.3](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md) Markdown knowledge bundles. It works directly over a personal wiki vault or a project Git repository without required config files, background daemons, or a required index.
+
+## Build and install
+
+Requires Go 1.27.4 or newer.
+
+```sh
+CGO_ENABLED=0 go build -o bin/knopher ./cmd/knopher
+ln -sf knopher bin/knp
+./bin/knopher --help
+```
+
+Or install both `knopher` and `knp` to `$GOBIN`:
+
+```sh
+CGO_ENABLED=0 go install ./cmd/...
+```
+
+A Homebrew formula template is included at [packaging/homebrew/knopher.rb](packaging/homebrew/knopher.rb); it builds `knopher` from source with `CGO_ENABLED=0` and symlinks `knp` to `knopher`.
+
+## Usage
+
+Global flags are accepted before the subcommand:
+
+- `--root DIR`: Bundle root directory. Resolution precedence: `--root` > `$KNOPHER_ROOT` > `$OKF_ROOT` > walk up from CWD (stopping at `.git`) for an `index.md` declaring `okf_version` > `.`.
+- `--as-of RFC3339`: Reference UTC timestamp (`RFC3339` or `YYYY-MM-DD`) for deterministic `stale_after` checks. Defaults to `$KNOPHER_AS_OF`, then `$LEAFCUTTER_AS_OF`, otherwise the current UTC clock.
+
+Invoking via `knp` behaves identically to `knopher`, and help text, usage strings, and error hints automatically reflect whichever binary or symlink name was invoked.
+
+### Commands
+
+```sh
+# Ranked BM25F search across path, title, tags, description, and body
+knopher search [--limit 8] [--prefix DIR/] [--type TYPE] [--tag TAG] [--status STATUS] [--current] [--paths-only] [--json] QUERY
+
+# Frontmatter-only catalog and TOC (skips body scanning for speed)
+knopher list [--prefix DIR/] [--type TYPE] [--tag TAG] [--status STATUS] [--active] [--deprecated] [--stale] [--fresh] [--unverified] [--group-by none|dir|type] [--paths-only] [--json]
+
+# Inspect metadata, link counts, and heading tree before fetching a section
+knopher show --outline [--json] REF
+
+# Read a concept, index.md, or a specific heading section (by text, slug, or disambiguated path)
+knopher show [--follow-superseded] [--json] REF[#HEADING]
+
+# Build a bounded agent context pack (root concept + linked neighbor descriptions or full bodies)
+knopher read [--depth 1] [--full] [--max-chars 60000] [--include-deprecated] [--edge-kind KIND] [--json] REF
+
+# List 1-hop inbound and outbound edges with explicit provenance kinds
+knopher links [--direction inbound|outbound|both] [--external] [--json] REF
+
+# Walk multi-hop concept neighborhoods (alias: related)
+knopher neighbors [--depth 1] [--direction inbound|outbound|both] [--edge-kind KIND] [--paths-only] [--json] REF
+
+# Export the deduplicated concept link graph
+knopher graph [--format mermaid|dot|json] [--prefix DIR/] [--current] [--edge-kind KIND] [--json]
+
+# Bundle summary (counts, edges, words, status/trust, stale, orphans, hubs) or facet frequencies
+knopher stats [--facet tags|types|status|trust] [--json]
+
+# Validate OKF v0.3 conformance plus optional editorial policies
+knopher validate [--strict] [--no-policy] [--check-stale] [--fail-on-unresolved] [POLICY FLAGS] [--json]
+```
+
+### Forgiving references (`REF`)
+
+`show`, `links`, `read`, and `neighbors` accept canonical bundle-relative paths (`tables/orders.md`) as well as CWD-relative/absolute paths inside `--root`, extensionless paths (`tables/orders`), directory paths (`tables` -> `tables/index.md` for `show`/`links`), and unique bare filename stems (`orders`). Ambiguous stems exit `1` and list all matching canonical paths.
+
+### Declarative validation policies (`x-knopher` and CLI flags)
+
+`validate` enforces portable OKF v0.3 conformance by default (`okf/*` rule codes). Repositories can layer house editorial checks (`policy/*` rule codes) via repeatable CLI flags or optionally declare in-bundle defaults under `x-knopher:` in bundle-root `index.md` (bypassable with `--no-policy`):
+
+```yaml
+---
+okf_version: "0.3"
+title: Project Wiki
+description: Architecture and operational concepts.
+x-knopher:
+  require_version: "0.3"
+  require_root_fields: [title, description]
+  require_fields: [title, description, tags, generated.at]
+  forbid_fields: [timestamp]
+  require_headings: ["## Related"]
+  require_extension_prefix: true
+  check_orphans: true
+  check_index_coverage: true
+  fail_on_unresolved: true
+---
+```
+
+Checking links in Markdown files outside the bundle (such as a repository's `AGENTS.md`) is strictly CLI-only via `--check-links-from FILE` so untrusted bundles can never read files outside `--root`.
+
+### Output and exit codes
+
+- Bundle-relative paths are always slash-separated in both text and JSON output.
+- `stdout` carries command output only (`--json` always emits valid JSON on `stdout`). Lifecycle, truncation, and skipped-deprecated advisories in text mode and CLI errors are written to `stderr`.
+- Exit codes:
+  - `0`: Success (including 0 matches in `search` and `list`).
+  - `1`: Validation failure (`validate`), or missing/ambiguous target or `superseded_by` cycle (`show`, `links`, `read`, `neighbors`).
+  - `2`: Invalid CLI flags, malformed `--as-of`, unreadable `--root`, or fatal bundle I/O error.
+
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor checks and [AGENTS.md](AGENTS.md) for package architecture and OKF v0.3 invariants.

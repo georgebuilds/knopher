@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Verify zero third-party dependencies
+        run: |
+          MODS="$(go list -m all)"
+          test "$MODS" = "github.com/georgebuilds/knopher"
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race -count=1 -coverprofile=coverage.txt ./...
+
+      - name: Upload Go coverage to Codecov
+        uses: codecov/codecov-action@v6
+        with:
+          files: coverage.txt
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Build zero-CGO binaries
+        env:
+          CGO_ENABLED: "0"
+        run: go build ./cmd/knopher ./cmd/knp

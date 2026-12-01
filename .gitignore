@@ -1,0 +1,8 @@
+# Built binaries
+/knopher
+/knp
+/bin/
+/.notes/
+*.test
+*.out
+.DS_Store
