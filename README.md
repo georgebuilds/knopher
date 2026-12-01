@@ -1,8 +1,23 @@
 # Knopher (`knp`)
 
+[![Go](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![OKF](https://img.shields.io/badge/OKF-v0.3-0d9488)](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md)
+[![codecov](https://codecov.io/gh/georgebuilds/knopher/graph/badge.svg?token=2RWUSH5HBU)](https://codecov.io/gh/georgebuilds/knopher)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 Knopher is a zero-dependency, zero-CGO Go CLI for searching, reading, traversing, and validating [Open Knowledge Format (OKF) v0.3](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md) Markdown knowledge bundles. It works directly over a personal wiki vault or a project Git repository without required config files, background daemons, or a required index.
 
-## Build and install
+## Install
+
+### Homebrew
+
+```sh
+brew install georgebuilds/tap/knopher
+```
+
+This builds `knopher` from source with `CGO_ENABLED=0` and installs `knp` as a symlink to `knopher`.
+
+### From source
 
 Requires Go 1.27.4 or newer.
 
@@ -17,8 +32,6 @@ Or install both `knopher` and `knp` to `$GOBIN`:
 ```sh
 CGO_ENABLED=0 go install ./cmd/...
 ```
-
-A Homebrew formula template is included at [packaging/homebrew/knopher.rb](packaging/homebrew/knopher.rb); it builds `knopher` from source with `CGO_ENABLED=0` and symlinks `knp` to `knopher`.
 
 ## Usage
 
