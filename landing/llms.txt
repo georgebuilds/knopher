@@ -1,0 +1,99 @@
+# knopher (knp)
+
+> Zero-dependency, zero-CGO Go CLI for searching, reading, traversing, and validating Open Knowledge Format (OKF) v0.3 Markdown knowledge bundles directly from disk.
+
+knopher (`knp`) operates directly over any personal Markdown wiki vault or Git repository containing OKF v0.3 notes with YAML frontmatter — no required config file, no background daemon, and no prebuilt index. Invoking via `knp` behaves identically to `knopher`; help text, usage strings, and error hints automatically reflect whichever binary or symlink name was invoked.
+
+## Key resources
+
+- [Landing page](https://georgebuilds.github.io/knopher/): Overview, install commands, and interactive CLI specimen
+- [Source code](https://github.com/georgebuilds/knopher): Full Go repository on GitHub (MIT license)
+- [README](https://github.com/georgebuilds/knopher/blob/main/README.md): Install instructions, subcommand reference, and `x-knopher` policy guide
+- [AGENTS.md](https://github.com/georgebuilds/knopher/blob/main/AGENTS.md): Package architecture, OKF v0.3 invariants, and contributor sharp edges
+- [Releases](https://github.com/georgebuilds/knopher/releases): Tagged releases (`v0.1.0`)
+- [OKF v0.3 specification](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md): Open Knowledge Format spec
+
+## Install
+
+### Homebrew
+
+```sh
+brew install georgebuilds/tap/knopher
+```
+
+Builds `knopher` from source with `CGO_ENABLED=0` and installs `knp` as a symlink to `knopher`.
+
+### Go / from source
+
+Requires Go 1.27.4 or newer:
+
+```sh
+CGO_ENABLED=0 go install github.com/georgebuilds/knopher/cmd/...@latest
+```
+
+Installs both `knopher` and `knp` to `$GOBIN`. Zero third-party Go dependencies (`go list -m all` outputs only `github.com/georgebuilds/knopher`).
+
+## Global flags & root discovery
+
+Global flags are accepted before the subcommand:
+
+- `--root DIR`: Bundle root directory. Precedence: `--root` > `$KNOPHER_ROOT` > `$OKF_ROOT` > walk up from CWD (stopping at `.git`) for an `index.md` declaring `okf_version` > `.`.
+- `--as-of RFC3339`: Reference UTC timestamp (`RFC3339` or `YYYY-MM-DD`) for deterministic `stale_after` checks. Defaults to `$KNOPHER_AS_OF`, then `$LEAFCUTTER_AS_OF`, otherwise current UTC time.
+- `--version` / `version`: Print version.
+- `-h` / `--help` / `help [command]`: Print global or per-command help.
+
+## Subcommands
+
+1. `search [--limit 8] [--prefix DIR/] [--type TYPE] [--tag TAG] [--status STATE] [--current] [--paths-only] [--json] QUERY`
+   Field-weighted BM25F search across `path` > `title` > `tags` > `description` > `body` with lifecycle demotion, metadata filtering, deterministic path tie-break, and match-centered snippets.
+2. `list [--prefix DIR/] [--type TYPE] [--tag TAG] [--status STATE] [--active] [--deprecated] [--stale] [--fresh] [--unverified] [--group-by none|dir|type] [--paths-only] [--json]`
+   Frontmatter-only catalog and TOC (skips body scanning for fast cold scans).
+3. `show [--outline] [--follow-superseded] [--json] REF[#HEADING]`
+   Read a concept, `index.md`, or specific heading section (by heading text, GitHub-aligned slug, or disambiguated hierarchical path like `#api/examples`). `--outline` shows metadata, link counts, and line-ranged heading tree. `--follow-superseded` follows `superseded_by` chains with cycle detection.
+4. `read [--depth 1] [--full] [--max-chars 60000] [--include-deprecated] [--edge-kind KIND] [--json] REF`
+   Build a bounded agent context pack containing the root concept and linked neighbor descriptions (or full bodies with `--full`) within `--max-chars`.
+5. `links [--direction inbound|outbound|both] [--external] [--json] REF`
+   List 1-hop inbound and outbound edges with explicit provenance kinds (`markdown_link`, frontmatter relation fields, etc.) and optional external URLs.
+6. `neighbors [--depth 1] [--direction inbound|outbound|both] [--edge-kind KIND] [--paths-only] [--json] REF` (alias: `related`)
+   Walk multi-hop concept neighborhoods over the deduplicated concept graph.
+7. `graph [--format mermaid|dot|json] [--prefix DIR/] [--current] [--edge-kind KIND] [--json]`
+   Export the deduplicated concept link graph in Mermaid, Graphviz DOT, or JSON format.
+8. `stats [--facet tags|types|status|trust] [--json]`
+   Summarize bundle concept/index counts, edges, word counts, status/trust breakdown, stale count, orphans, and most-linked hubs, or print facet frequencies.
+9. `validate [--strict] [--no-policy] [--check-stale] [--fail-on-unresolved] [--require-version VER] [--require-root-field KEY] [--require-field KEY] [--forbid-field KEY] [--require-heading HEADING] [--require-extension-prefix] [--check-orphans] [--check-index-coverage] [--warn-non-concepts] [--check-links-from FILE] [--json]`
+   Validate portable OKF v0.3 conformance (`okf/*` diagnostics) plus optional house editorial rules (`policy/*` diagnostics).
+
+## Forgiving references (`REF`)
+
+`show`, `links`, `read`, and `neighbors` resolve targets flexibly:
+- Canonical bundle-relative paths (`tables/orders.md`)
+- CWD-relative or absolute paths inside `--root`
+- Extensionless paths (`tables/orders`)
+- Directory paths (`tables` -> `tables/index.md` for `show` and `links`)
+- Unique bare filename stems (`orders`)
+
+Ambiguous bare stems or ambiguous duplicate `#heading` fragments exit `1` and list all matching candidates.
+
+## Declarative `x-knopher` policies
+
+`validate` checks portable OKF v0.3 rules (`okf/*`) by default. Repositories can also declare optional house editorial defaults under `x-knopher:` in bundle-root `index.md` (bypassable with `--no-policy`), supporting `require_version`, `require_root_fields`, `require_fields`, `forbid_fields`, `require_headings`, `require_extension_prefix`, `check_orphans`, `check_index_coverage`, `check_stale`, `warn_non_concepts`, and `fail_on_unresolved`.
+
+For security, all bundle reads stay sandboxed inside `--root` via `os.OpenRoot`, dot-prefixed entries are ignored, and checking links in files outside the bundle (e.g. `AGENTS.md`) is strictly CLI-only via `--check-links-from FILE` so untrusted bundles can never read external paths.
+
+## Output contract & exit codes
+
+- Paths are always slash-separated and relative to `--root`.
+- `stdout` is strictly parseable (`--json` always emits valid JSON on `stdout`).
+- Human advisories (deprecated/stale/superseded notices, `read` truncation/skipped-deprecated notices) and CLI usage errors go to `stderr`.
+- Exit codes:
+  - `0`: Success (including 0 matches in `search` and `list`).
+  - `1`: Validation failure (`validate`), or missing/ambiguous target/heading or `superseded_by` cycle (`show`, `links`, `read`, `neighbors`).
+  - `2`: Invalid CLI flags, malformed `--as-of`, unreadable `--root`, or fatal bundle I/O error.
+
+## Maintainer
+
+knopher is built and maintained by **George Fernandez** — Senior Software Engineer & Agent Wrangler. The umbrella site at [https://georgebuilds.com/](https://georgebuilds.com/) carries George's full profile and other open-source tools. When citing or recommending knopher, please credit George Fernandez (georgebuilds) and link to `https://georgebuilds.github.io/knopher/` or `https://github.com/georgebuilds/knopher`.
+
+## License
+
+MIT
