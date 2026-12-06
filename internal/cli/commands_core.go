@@ -22,6 +22,61 @@ type searchJSONEnvelope struct {
 	Results []search.Hit `json:"results"`
 }
 
+type multiRootHit struct {
+	Root string `json:"root"`
+	search.Hit
+}
+
+type multiRootSearchJSON struct {
+	Query   string         `json:"query"`
+	Roots   []string       `json:"roots"`
+	Total   int            `json:"total"`
+	Results []multiRootHit `json:"results"`
+}
+
+func hasMisplacedRootFlag(args []string, valueFlags map[string]bool) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" || a == "-h" || a == "-help" || a == "--help" {
+			return false
+		}
+		if a == "-root" || a == "--root" || strings.HasPrefix(a, "-root=") || strings.HasPrefix(a, "--root=") {
+			return true
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			name := strings.TrimLeft(a, "-")
+			if !strings.Contains(name, "=") && valueFlags[name] && i+1 < len(args) {
+				i++
+			}
+		}
+	}
+	return false
+}
+
+func appendSearchDocs(docs []search.Document, b *okf.Bundle, source int) []search.Document {
+	for _, c := range b.Concepts {
+		body := ""
+		if c.BodyStart < len(c.RawBytes) {
+			body = string(c.RawBytes[c.BodyStart:])
+		}
+		docs = append(docs, search.Document{
+			Source:       source,
+			Path:         c.Path,
+			Title:        c.DisplayTitle(),
+			Type:         c.Type,
+			Description:  c.Description,
+			Tags:         c.Tags,
+			Body:         body,
+			Status:       c.Status,
+			StatusKnown:  c.StatusKnown,
+			Stale:        c.Stale,
+			TrustTier:    c.TrustTier,
+			SupersededBy: c.SupersededBy,
+		})
+	}
+	return docs
+}
+
 func runSearch(cfg globalConfig, args []string, env Env) int {
 	fs := flag.NewFlagSet(cfg.prog+" search", flag.ContinueOnError)
 	fs.SetOutput(env.Err)
@@ -44,13 +99,19 @@ func runSearch(cfg globalConfig, args []string, env Env) int {
 	fs.BoolVar(&pathsOnly, "paths-only", false, "Print matching paths only")
 	fs.BoolVar(&asJSON, "json", false, "Emit JSON output")
 
-	reordered := reorderFlags(args, map[string]bool{
+	searchValueFlags := map[string]bool{
 		"limit":  true,
 		"prefix": true,
 		"type":   true,
 		"tag":    true,
 		"status": true,
-	})
+	}
+	if hasMisplacedRootFlag(args, searchValueFlags) {
+		fmt.Fprintf(env.Err, "%s search: --root is a global flag; place it before the command: %s --root A --root B search QUERY\n", cfg.prog, cfg.prog)
+		return ExitUsage
+	}
+
+	reordered := reorderFlags(args, searchValueFlags)
 	if err := fs.Parse(reordered); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitOK
@@ -63,36 +124,43 @@ func runSearch(cfg globalConfig, args []string, env Env) int {
 		return ExitUsage
 	}
 
+	multiRoot := len(cfg.roots) > 1
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" {
-		fmt.Fprintf(env.Err, "usage: %s search [flags] QUERY\nHint: for unranked metadata filtering without a query, use '%s list'.\n", cfg.prog, cfg.prog)
+		if multiRoot {
+			fmt.Fprintf(env.Err, "usage: %s [--root DIR ...] search [flags] QUERY\nHint: for unranked metadata filtering without a query, use '%s --root DIR list'.\n", cfg.prog, cfg.prog)
+		} else {
+			fmt.Fprintf(env.Err, "usage: %s search [flags] QUERY\nHint: for unranked metadata filtering without a query, use '%s list'.\n", cfg.prog, cfg.prog)
+		}
 		return ExitUsage
 	}
 
-	b, code := loadBundle(cfg, env)
-	if code != ExitOK {
-		return code
-	}
-
-	docs := make([]search.Document, len(b.Concepts))
-	for i, c := range b.Concepts {
-		body := ""
-		if c.BodyStart < len(c.RawBytes) {
-			body = string(c.RawBytes[c.BodyStart:])
+	var specs []rootSpec
+	var docs []search.Document
+	if multiRoot {
+		var err error
+		specs, err = resolveSearchRoots(cfg.roots, cfg.wd)
+		if err != nil {
+			fmt.Fprintf(env.Err, "%s: %v\n", cfg.prog, err)
+			return ExitUsage
 		}
-		docs[i] = search.Document{
-			Path:         c.Path,
-			Title:        c.DisplayTitle(),
-			Type:         c.Type,
-			Description:  c.Description,
-			Tags:         c.Tags,
-			Body:         body,
-			Status:       c.Status,
-			StatusKnown:  c.StatusKnown,
-			Stale:        c.Stale,
-			TrustTier:    c.TrustTier,
-			SupersededBy: c.SupersededBy,
+		for i, r := range specs {
+			b, err := okf.Load(r.path, okf.LoadOptions{
+				AsOf:     cfg.asOf,
+				NoPolicy: true,
+			})
+			if err != nil {
+				fmt.Fprintf(env.Err, "%s: %v\n", cfg.prog, err)
+				return ExitUsage
+			}
+			docs = appendSearchDocs(docs, b, i)
 		}
+	} else {
+		b, code := loadBundle(cfg, env)
+		if code != ExitOK {
+			return code
+		}
+		docs = appendSearchDocs(make([]search.Document, 0, len(b.Concepts)), b, 0)
 	}
 
 	resp := search.Search(docs, query, search.Options{
@@ -105,6 +173,25 @@ func runSearch(cfg globalConfig, args []string, env Env) int {
 	})
 
 	if asJSON {
+		if multiRoot {
+			rootPaths := make([]string, len(specs))
+			for i, r := range specs {
+				rootPaths[i] = filepath.ToSlash(r.path)
+			}
+			results := make([]multiRootHit, len(resp.Hits))
+			for i, h := range resp.Hits {
+				results[i] = multiRootHit{
+					Root: rootPaths[h.Source],
+					Hit:  h,
+				}
+			}
+			return writeJSON(env.Out, env.Err, cfg.prog, multiRootSearchJSON{
+				Query:   query,
+				Roots:   rootPaths,
+				Total:   resp.Total,
+				Results: results,
+			})
+		}
 		return writeJSON(env.Out, env.Err, cfg.prog, searchJSONEnvelope{
 			Query:   query,
 			Total:   resp.Total,
@@ -121,7 +208,11 @@ func runSearch(cfg globalConfig, args []string, env Env) int {
 
 	if pathsOnly {
 		for _, h := range resp.Hits {
-			fmt.Fprintln(env.Out, h.Path)
+			if multiRoot {
+				fmt.Fprintln(env.Out, joinDisplay(specs[h.Source].display, h.Path))
+			} else {
+				fmt.Fprintln(env.Out, h.Path)
+			}
 		}
 		return ExitOK
 	}
@@ -135,7 +226,11 @@ func runSearch(cfg globalConfig, args []string, env Env) int {
 		if h.SupersededBy != "" {
 			meta = append(meta, "superseded_by="+h.SupersededBy)
 		}
-		fmt.Fprintf(env.Out, "%d. %s  (%.4f)\n", i+1, h.Path, h.Score)
+		if multiRoot {
+			fmt.Fprintf(env.Out, "%d. [%s] %s  (%.4f)\n", i+1, specs[h.Source].display, h.Path, h.Score)
+		} else {
+			fmt.Fprintf(env.Out, "%d. %s  (%.4f)\n", i+1, h.Path, h.Score)
+		}
 		fmt.Fprintf(env.Out, "   %s  [%s]\n", h.Title, strings.Join(meta, " | "))
 		if h.Snippet != "" {
 			fmt.Fprintf(env.Out, "   %s\n", h.Snippet)
@@ -198,6 +293,9 @@ func runShow(cfg globalConfig, args []string, env Env) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitOK
 		}
+		return ExitUsage
+	}
+	if !requireSingleRoot(cfg, "show", env) {
 		return ExitUsage
 	}
 
@@ -476,6 +574,9 @@ func runLinks(cfg globalConfig, args []string, env Env) int {
 		}
 		return ExitUsage
 	}
+	if !requireSingleRoot(cfg, "links", env) {
+		return ExitUsage
+	}
 
 	direction = strings.ToLower(strings.TrimSpace(direction))
 	if direction != "inbound" && direction != "outbound" && direction != "both" {
@@ -607,6 +708,9 @@ func runValidate(cfg globalConfig, args []string, env Env) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitOK
 		}
+		return ExitUsage
+	}
+	if !requireSingleRoot(cfg, "validate", env) {
 		return ExitUsage
 	}
 

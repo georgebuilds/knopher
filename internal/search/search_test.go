@@ -1,6 +1,8 @@
 package search
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -297,5 +299,133 @@ func TestSearchPrefixEmptyQueryUnknownStatusAndFallbackSnippets(t *testing.T) {
 	rTagMiss := Search(utf8Docs, "targetterm", Options{Type: "Guide", Status: "stable", Tags: []string{"", "missing"}})
 	if rTagMiss.Total != 0 {
 		t.Fatalf("expected tag mismatch to return 0 hits, got %+v", rTagMiss)
+	}
+}
+
+func TestMultiRootUnifiedCorpusStableTieBreakAndFilters(t *testing.T) {
+	// 1. Unified-corpus IDF calibration across shards:
+	// Domain root (Source 0): 10 docs mentioning "payment", including canonical tables/payments.md.
+	// General root (Source 1): 50 unrelated docs, 1 of which mentions "payment" once in body prose.
+	// Under a unified corpus, canonical path+title match in Source 0 must rank #1.
+	var unified []Document
+	unified = append(unified, Document{
+		Source:      0,
+		Path:        "tables/payments.md",
+		Title:       "Payment Ledger",
+		Type:        "Table",
+		Description: "Canonical payment events table.",
+		Tags:        []string{"payments"},
+		Body:        "Stores all settled payment records.",
+		Status:      "stable",
+		StatusKnown: true,
+		TrustTier:   "human-reviewed",
+	})
+	for i := 0; i < 9; i++ {
+		unified = append(unified, Document{
+			Source:      0,
+			Path:        fmt.Sprintf("guides/pay-%02d.md", i),
+			Title:       fmt.Sprintf("Guide %d", i),
+			Type:        "Guide",
+			Body:        "Operational payment processing workflow.",
+			Status:      "stable",
+			StatusKnown: true,
+		})
+	}
+	unified = append(unified, Document{
+		Source:      1,
+		Path:        "hr/handbook.md",
+		Title:       "Employee Handbook",
+		Type:        "Policy",
+		Body:        "Submit expense receipts before Friday to receive reimbursement payment.",
+		Status:      "stable",
+		StatusKnown: true,
+	})
+	for i := 0; i < 49; i++ {
+		unified = append(unified, Document{
+			Source:      1,
+			Path:        fmt.Sprintf("general/note-%02d.md", i),
+			Title:       fmt.Sprintf("General Note %d", i),
+			Type:        "Note",
+			Body:        "Unrelated organizational documentation and policies.",
+			Status:      "stable",
+			StatusKnown: true,
+		})
+	}
+
+	resp := Search(unified, "payment", Options{Limit: 10})
+	if len(resp.Hits) == 0 || resp.Hits[0].Path != "tables/payments.md" || resp.Hits[0].Source != 0 {
+		t.Fatalf("expected tables/payments.md from source 0 to rank #1, got %+v", resp.Hits)
+	}
+
+	// 2. Identical documents across two sources score identically and preserve both hits;
+	// sort.SliceStable breaks exact (Score, Path) ties in input order (root order).
+	dupA := Document{
+		Source:      0,
+		Path:        "tables/orders.md",
+		Title:       "Orders",
+		Type:        "Table",
+		Tags:        []string{"sales"},
+		Body:        "Customer orders table.",
+		Status:      "stable",
+		StatusKnown: true,
+	}
+	dupB := dupA
+	dupB.Source = 1
+
+	ab := Search([]Document{dupA, dupB}, "orders", Options{Limit: 10})
+	if ab.Total != 2 || len(ab.Hits) != 2 {
+		t.Fatalf("expected both colliding-path hits preserved, got %+v", ab)
+	}
+	if ab.Hits[0].Score != ab.Hits[1].Score {
+		t.Fatalf("expected identical docs in different sources to have identical scores: %v vs %v", ab.Hits[0].Score, ab.Hits[1].Score)
+	}
+	if ab.Hits[0].Source != 0 || ab.Hits[1].Source != 1 {
+		t.Fatalf("expected stable tie-break source 0 before source 1, got %d then %d", ab.Hits[0].Source, ab.Hits[1].Source)
+	}
+
+	ba := Search([]Document{dupB, dupA}, "orders", Options{Limit: 10})
+	if ba.Hits[0].Source != 1 || ba.Hits[1].Source != 0 {
+		t.Fatalf("expected reversed input order to break tie source 1 before source 0, got %d then %d", ba.Hits[0].Source, ba.Hits[1].Source)
+	}
+
+	// 3. Adding a non-empty second root shifts scores (proves corpus statistics are unified).
+	solo := Search([]Document{dupA}, "orders", Options{Limit: 10})
+	extra := Document{
+		Source:      1,
+		Path:        "ops/deploy.md",
+		Title:       "Deploy Guide",
+		Type:        "Playbook",
+		Body:        "Blue-green deployment procedure.",
+		Status:      "stable",
+		StatusKnown: true,
+	}
+	withExtra := Search([]Document{dupA, extra}, "orders", Options{Limit: 10})
+	if len(solo.Hits) != 1 || len(withExtra.Hits) != 1 {
+		t.Fatalf("expected 1 hit in both solo and withExtra")
+	}
+	if solo.Hits[0].Score == withExtra.Hits[0].Score {
+		t.Fatalf("expected adding a non-empty root to shift unified-corpus IDF/score, both got %.4f", solo.Hits[0].Score)
+	}
+
+	// 4. Filters (Prefix, Type, Tags, Status, Current) do NOT alter IDF/scores.
+	filtered := Search([]Document{dupA, extra}, "orders", Options{
+		Prefix:  "tables/",
+		Type:    "Table",
+		Tags:    []string{"sales"},
+		Status:  "stable",
+		Current: true,
+		Limit:   10,
+	})
+	if len(filtered.Hits) != 1 || filtered.Hits[0].Score != withExtra.Hits[0].Score {
+		t.Fatalf("expected filters not to change unified corpus score: unfiltered=%.4f filtered=%+v", withExtra.Hits[0].Score, filtered.Hits)
+	}
+
+	// 5. Hit.Source is excluded from JSON marshaling (json:"-").
+	raw, err := json.Marshal(ab.Hits[1])
+	if err != nil {
+		t.Fatalf("marshal Hit: %v", err)
+	}
+	if strings.Contains(strings.ToLower(string(raw)), `"source"`) {
+		t.Fatalf("expected Hit.Source omitted from JSON, got %s", raw)
 	}
 }

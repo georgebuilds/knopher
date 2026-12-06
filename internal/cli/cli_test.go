@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -947,6 +948,654 @@ Some detailed operational text about billing, orders, latency, and freshness met
 		code, _, errOut := runCLI([]string{"knopher", "--root", dir, "search", "revenue latency", "--json"}, nil)
 		if code != ExitOK {
 			b.Fatalf("benchmark search failed code=%d err=%s", code, errOut)
+		}
+	}
+}
+
+func TestSingleRootGoldenCompatibility(t *testing.T) {
+	dir := makeFixtureBundle(t)
+
+	// 1. Single-root search text golden (exact byte equality).
+	wantText := "1. tables/orders.md  (0.2714)\n" +
+		"   Customer Orders  [BigQuery Table | stable | human-reviewed]\n" +
+		"   One row per completed customer order.\n" +
+		"2. playbooks/freshness.md  (0.1594)\n" +
+		"   Freshness Alert Runbook  [Playbook | stable | machine-confirmed | stale]\n" +
+		"   Trigger Orders lagged behind SLA.[^orders-src] Check [orders](../tables/orders.md#error-handling). [^orders-src]: Customer Orders\n" +
+		"3. tables/orders-v1.md  (0.0968)\n" +
+		"   Legacy Orders  [BigQuery Table | deprecated | unverified | superseded_by=tables/orders.md]\n" +
+		"   Legacy Superseded by [Customer Orders](orders.md).\n"
+	code, out, errOut := runCLI([]string{"knopher", "--root", dir, "search", "orders"}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("single-root search text failed code=%d err=%q", code, errOut)
+	}
+	if out != wantText {
+		t.Fatalf("single-root search text golden mismatch:\ngot:\n%s\nwant:\n%s", out, wantText)
+	}
+
+	// 2. Single-root search --paths-only golden (exact byte equality).
+	wantPaths := "tables/orders.md\nplaybooks/freshness.md\ntables/orders-v1.md\n"
+	code, out, errOut = runCLI([]string{"knopher", "--root", dir, "search", "--paths-only", "orders"}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("single-root search --paths-only failed code=%d err=%q", code, errOut)
+	}
+	if out != wantPaths {
+		t.Fatalf("single-root search --paths-only golden mismatch:\ngot:\n%q\nwant:\n%q", out, wantPaths)
+	}
+
+	// 3. Single-root search --json golden (exact byte equality; no "roots" or "root" keys).
+	wantJSON := "{\n" +
+		"  \"query\": \"orders\",\n" +
+		"  \"total\": 3,\n" +
+		"  \"results\": [\n" +
+		"    {\n" +
+		"      \"path\": \"tables/orders.md\",\n" +
+		"      \"title\": \"Customer Orders\",\n" +
+		"      \"type\": \"BigQuery Table\",\n" +
+		"      \"status\": \"stable\",\n" +
+		"      \"stale\": false,\n" +
+		"      \"trust_tier\": \"human-reviewed\",\n" +
+		"      \"superseded_by\": \"\",\n" +
+		"      \"score\": 0.2714,\n" +
+		"      \"snippet\": \"One row per completed customer order.\"\n" +
+		"    },\n" +
+		"    {\n" +
+		"      \"path\": \"playbooks/freshness.md\",\n" +
+		"      \"title\": \"Freshness Alert Runbook\",\n" +
+		"      \"type\": \"Playbook\",\n" +
+		"      \"status\": \"stable\",\n" +
+		"      \"stale\": true,\n" +
+		"      \"trust_tier\": \"machine-confirmed\",\n" +
+		"      \"superseded_by\": \"\",\n" +
+		"      \"score\": 0.1594,\n" +
+		"      \"snippet\": \"Trigger Orders lagged behind SLA.[^orders-src] Check [orders](../tables/orders.md#error-handling). [^orders-src]: Customer Orders\"\n" +
+		"    },\n" +
+		"    {\n" +
+		"      \"path\": \"tables/orders-v1.md\",\n" +
+		"      \"title\": \"Legacy Orders\",\n" +
+		"      \"type\": \"BigQuery Table\",\n" +
+		"      \"status\": \"deprecated\",\n" +
+		"      \"stale\": false,\n" +
+		"      \"trust_tier\": \"unverified\",\n" +
+		"      \"superseded_by\": \"tables/orders.md\",\n" +
+		"      \"score\": 0.0968,\n" +
+		"      \"snippet\": \"Legacy Superseded by [Customer Orders](orders.md).\"\n" +
+		"    }\n" +
+		"  ]\n" +
+		"}\n"
+	code, out, errOut = runCLI([]string{"knopher", "--root", dir, "search", "--json", "orders"}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("single-root search --json failed code=%d err=%q", code, errOut)
+	}
+	if out != wantJSON {
+		t.Fatalf("single-root search --json golden mismatch:\ngot:\n%s\nwant:\n%s", out, wantJSON)
+	}
+
+	// 4. Single-root stats --json preserves absolute trailing-slash --root untouched (no filepath.Clean).
+	trailingRoot := dir + string(filepath.Separator)
+	code, out, errOut = runCLI([]string{"knopher", "--root", trailingRoot, "stats", "--json"}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("single-root stats --json failed code=%d err=%q", code, errOut)
+	}
+	var st statsJSONEnvelope
+	if err := json.Unmarshal([]byte(out), &st); err != nil {
+		t.Fatalf("invalid stats JSON: %v", err)
+	}
+	if st.Root != trailingRoot {
+		t.Fatalf("single-root stats --json modified root: got %q, want %q", st.Root, trailingRoot)
+	}
+
+	// 5. Blank --root is ignored and falls back to $KNOPHER_ROOT as before.
+	code, out, errOut = runCLI([]string{"knp", "--root", "", "--root", "   ", "search", "--paths-only", "orders"}, map[string]string{
+		"KNOPHER_ROOT": dir,
+	})
+	if code != ExitOK || errOut != "" || out != wantPaths {
+		t.Fatalf("blank --root fallback failed: code=%d err=%q out=%q", code, errOut, out)
+	}
+
+	// 6. $KNOPHER_ROOT is NOT split on ':' (single literal path containing ':' works).
+	if runtime.GOOS != "windows" {
+		colonDir := filepath.Join(t.TempDir(), "Notes 2024:25", "wiki")
+		writeFixture(t, colonDir, "index.md", "---\nokf_version: \"0.3\"\n---\n")
+		writeFixture(t, colonDir, "notes/item.md", "---\ntype: Note\ntitle: Colon Path Item\n---\nLiteral colon root test.\n")
+		code, out, errOut = runCLI([]string{"knp", "search", "--paths-only", "colon"}, map[string]string{
+			"KNOPHER_ROOT": colonDir,
+		})
+		if code != ExitOK || errOut != "" || strings.TrimSpace(out) != "notes/item.md" {
+			t.Fatalf("$KNOPHER_ROOT with literal ':' failed: code=%d err=%q out=%q", code, errOut, out)
+		}
+	}
+}
+
+func TestMultiRootSearchCoreAndOutputFormats(t *testing.T) {
+	parent := t.TempDir()
+	dirA := filepath.Join(parent, "commerce-wiki")
+	dirB := filepath.Join(parent, "analytics-wiki")
+
+	writeFixture(t, dirA, "index.md", "---\nokf_version: \"0.3\"\ntitle: Commerce\n---\n")
+	writeFixture(t, dirA, "tables/orders.md", `---
+type: BigQuery Table
+title: Customer Orders
+description: One row per completed customer order.
+tags: [sales, orders]
+status: stable
+---
+
+# Orders
+
+Canonical customer orders table with refund reconciliation.
+`)
+	writeFixture(t, dirA, "guides/billing.md", `---
+type: Guide
+title: Billing Guide
+description: Monthly invoice pipeline.
+tags: [billing]
+status: stable
+---
+
+Billing settlement guide.
+`)
+
+	writeFixture(t, dirB, "index.md", "---\nokf_version: \"0.3\"\ntitle: Analytics\n---\n")
+	writeFixture(t, dirB, "tables/orders.md", `---
+type: BigQuery Table
+title: Customer Orders
+description: One row per completed customer order.
+tags: [sales, orders]
+status: stable
+---
+
+# Orders
+
+Canonical customer orders table with refund reconciliation.
+`)
+	writeFixture(t, dirB, "models/churn.md", `---
+type: Model
+title: Churn Forecast
+description: Weekly customer churn metrics.
+tags: [analytics]
+status: stable
+---
+
+Predicts customer churn from retention cohorts.
+`)
+
+	runAt := func(wd string, args []string) (int, string, string) {
+		var out, errB bytes.Buffer
+		c := Run(args, Env{
+			Out: &out,
+			Err: &errB,
+			Now: func() time.Time { return time.Date(2026, 6, 20, 0, 0, 0, 0, time.UTC) },
+			Wd:  wd,
+		})
+		return c, out.String(), errB.String()
+	}
+
+	// Row #2 + #5: Repeatable --root dirA --root dirB search --json with colliding path.
+	code, out, errOut := runAt(parent, []string{"knp", "--root", "commerce-wiki", "--root", "analytics-wiki", "search", "--json", "orders"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("multi-root search --json failed: code=%d err=%q", code, errOut)
+	}
+	var mr multiRootSearchJSON
+	if err := json.Unmarshal([]byte(out), &mr); err != nil {
+		t.Fatalf("invalid multi-root JSON: %v\n%s", err, out)
+	}
+	wantRoots := []string{filepath.ToSlash(dirA), filepath.ToSlash(dirB)}
+	if len(mr.Roots) != 2 || mr.Roots[0] != wantRoots[0] || mr.Roots[1] != wantRoots[1] {
+		t.Fatalf("unexpected roots: got %v, want %v", mr.Roots, wantRoots)
+	}
+	if mr.Total != 2 || len(mr.Results) != 2 {
+		t.Fatalf("expected 2 colliding-path hits, got %+v", mr)
+	}
+	if mr.Results[0].Score != mr.Results[1].Score {
+		t.Fatalf("expected identical docs across roots to score equally: %.4f vs %.4f", mr.Results[0].Score, mr.Results[1].Score)
+	}
+	if mr.Results[0].Root != wantRoots[0] || mr.Results[1].Root != wantRoots[1] {
+		t.Fatalf("expected tie-break by --root order [A, B], got [%q, %q]", mr.Results[0].Root, mr.Results[1].Root)
+	}
+	if mr.Results[0].Path != "tables/orders.md" || mr.Results[1].Path != "tables/orders.md" {
+		t.Fatalf("expected bundle-relative paths in JSON, got %q and %q", mr.Results[0].Path, mr.Results[1].Path)
+	}
+
+	// Reversed --root order reverses tie-break deterministically.
+	code, out, errOut = runAt(parent, []string{"knp", "--root", "analytics-wiki", "--root", "commerce-wiki", "search", "--json", "orders"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("reversed multi-root search --json failed: code=%d err=%q", code, errOut)
+	}
+	var mrRev multiRootSearchJSON
+	if err := json.Unmarshal([]byte(out), &mrRev); err != nil {
+		t.Fatalf("invalid reversed JSON: %v", err)
+	}
+	if mrRev.Results[0].Root != wantRoots[1] || mrRev.Results[1].Root != wantRoots[0] {
+		t.Fatalf("expected reversed tie-break [B, A], got [%q, %q]", mrRev.Results[0].Root, mrRev.Results[1].Root)
+	}
+
+	// Row #5 text and --paths-only with colliding paths.
+	code, out, errOut = runAt(parent, []string{"knopher", "--root", "commerce-wiki", "--root", "analytics-wiki", "search", "orders"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("multi-root search text failed: code=%d err=%q", code, errOut)
+	}
+	if !strings.Contains(out, "1. [commerce-wiki] tables/orders.md") || !strings.Contains(out, "2. [analytics-wiki] tables/orders.md") {
+		t.Fatalf("expected [label] path text prefix, got:\n%s", out)
+	}
+	code, out, errOut = runAt(parent, []string{"knopher", "--root", "commerce-wiki", "--root", "analytics-wiki", "search", "--paths-only", "orders"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("multi-root search --paths-only failed: code=%d err=%q", code, errOut)
+	}
+	if out != "commerce-wiki/tables/orders.md\nanalytics-wiki/tables/orders.md\n" {
+		t.Fatalf("unexpected --paths-only output:\n%q", out)
+	}
+
+	// Global --limit truncation across roots.
+	code, out, errOut = runAt(parent, []string{"knopher", "--root", "commerce-wiki", "--root", "analytics-wiki", "search", "--limit", "1", "orders"})
+	if code != ExitOK || errOut != "" || !strings.Contains(out, "Showing 1 of 2 matches.") {
+		t.Fatalf("expected global --limit truncation notice, got code=%d err=%q out=%q", code, errOut, out)
+	}
+
+	// Row #3: All hits from only 1 of 2 roots -> multi-root output STILL active.
+	code, out, errOut = runAt(parent, []string{"knp", "--root", "commerce-wiki", "--root", "analytics-wiki", "search", "--json", "churn"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("single-matching-root search failed: code=%d err=%q", code, errOut)
+	}
+	var mrOne multiRootSearchJSON
+	if err := json.Unmarshal([]byte(out), &mrOne); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if len(mrOne.Roots) != 2 || mrOne.Total != 1 || mrOne.Results[0].Root != wantRoots[1] || mrOne.Results[0].Path != "models/churn.md" {
+		t.Fatalf("expected multi-root attribution when only root B matches: %+v", mrOne)
+	}
+
+	// Row #4: Zero matches in multi-root search (json, text, --paths-only).
+	code, out, errOut = runAt(parent, []string{"knp", "--root", "commerce-wiki", "--root", "analytics-wiki", "search", "--json", "zzzznomatch"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("multi-root 0 matches JSON failed: code=%d err=%q", code, errOut)
+	}
+	if !strings.Contains(out, `"roots": [`) || !strings.Contains(out, `"results": []`) || !strings.Contains(out, `"total": 0`) {
+		t.Fatalf("expected roots and empty results array in 0-match JSON, got:\n%s", out)
+	}
+	code, out, errOut = runAt(parent, []string{"knp", "--root", "commerce-wiki", "--root", "analytics-wiki", "search", "zzzznomatch"})
+	if code != ExitOK || errOut != "" || out != "No results for \"zzzznomatch\".\n" {
+		t.Fatalf("multi-root 0 matches text got code=%d err=%q out=%q", code, errOut, out)
+	}
+	code, out, errOut = runAt(parent, []string{"knp", "--root", "commerce-wiki", "--root", "analytics-wiki", "search", "--paths-only", "zzzznomatch"})
+	if code != ExitOK || errOut != "" || out != "" {
+		t.Fatalf("multi-root 0 matches --paths-only got code=%d err=%q out=%q", code, errOut, out)
+	}
+
+	// Row #6: Root equal to Wd + dot-dir root (--root . --root .notes/wiki).
+	repoWithNotes := t.TempDir()
+	writeFixture(t, repoWithNotes, "index.md", "---\nokf_version: \"0.3\"\n---\n")
+	writeFixture(t, repoWithNotes, "docs/main.md", "---\ntype: Guide\ntitle: Main Widget\n---\nWidget overview.\n")
+	writeFixture(t, repoWithNotes, ".notes/wiki/index.md", "---\nokf_version: \"0.3\"\n---\n")
+	writeFixture(t, repoWithNotes, ".notes/wiki/scratch/note.md", "---\ntype: Note\ntitle: Scratch Widget\n---\nWidget scratchpad.\n")
+
+	code, out, errOut = runAt(repoWithNotes, []string{"knp", "--root", ".", "--root", ".notes/wiki", "search", "--paths-only", "widget"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("dot-dir multi-root --paths-only failed: code=%d err=%q", code, errOut)
+	}
+	if !strings.Contains(out, "./docs/main.md\n") || !strings.Contains(out, ".notes/wiki/scratch/note.md\n") {
+		t.Fatalf("expected ./ prefix for '.' root and .notes/wiki/ prefix for dot root, got:\n%s", out)
+	}
+	code, out, errOut = runAt(repoWithNotes, []string{"knp", "--root", ".", "--root", ".notes/wiki", "search", "widget"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("dot-dir multi-root text failed: code=%d err=%q", code, errOut)
+	}
+	if !strings.Contains(out, "[.] docs/main.md") || !strings.Contains(out, "[.notes/wiki] scratch/note.md") {
+		t.Fatalf("expected [.] and [.notes/wiki] labels in text output, got:\n%s", out)
+	}
+
+	// Row #7: External roots outside Wd sharing basename (/tmp/.../x/wiki, /tmp/.../y/wiki).
+	extParent := t.TempDir()
+	extX := filepath.Join(extParent, "x", "wiki")
+	extY := filepath.Join(extParent, "y", "wiki")
+	otherWd := filepath.Join(extParent, "work")
+	if err := os.MkdirAll(otherWd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, extX, "a.md", "---\ntype: Note\ntitle: External Alpha\n---\nExternal beacon.\n")
+	writeFixture(t, extY, "b.md", "---\ntype: Note\ntitle: External Beta\n---\nExternal beacon.\n")
+	code, out, errOut = runAt(otherWd, []string{"knp", "--root", extX, "--root", extY, "search", "beacon"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("external shared-basename search failed: code=%d err=%q", code, errOut)
+	}
+	if !strings.Contains(out, "["+filepath.ToSlash(extX)+"] a.md") || !strings.Contains(out, "["+filepath.ToSlash(extY)+"] b.md") {
+		t.Fatalf("expected injective full-path labels for external roots, got:\n%s", out)
+	}
+
+	// Row #8 (adjusted per Opus #6): Duplicate roots deduplicate corpus, keep multi-root output mode.
+	code, out, errOut = runAt(parent, []string{"knp", "--root", "commerce-wiki", "--root", dirA, "search", "--json", "orders"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("duplicate-root search failed: code=%d err=%q", code, errOut)
+	}
+	var mrDup multiRootSearchJSON
+	if err := json.Unmarshal([]byte(out), &mrDup); err != nil {
+		t.Fatalf("invalid duplicate-root JSON: %v\n%s", err, out)
+	}
+	if len(mrDup.Roots) != 1 || mrDup.Roots[0] != wantRoots[0] || mrDup.Total != 1 || len(mrDup.Results) != 1 || mrDup.Results[0].Root != wantRoots[0] {
+		t.Fatalf("expected deduplicated corpus with multi-root schema active, got: %+v", mrDup)
+	}
+
+	// Blank --root ignored: "--root '' --root commerce-wiki" stays single-root; "--root '' --root A --root B" is multi-root.
+	code, out, errOut = runAt(parent, []string{"knp", "--root", "", "--root", "commerce-wiki", "search", "--json", "orders"})
+	if code != ExitOK || errOut != "" || strings.Contains(out, `"roots"`) {
+		t.Fatalf("blank + single --root should stay single-root mode, got code=%d err=%q out=%s", code, errOut, out)
+	}
+
+	// fPath & --prefix isolation from root directory name: root named "orders-team/wiki" must NOT match query "orders" or --prefix orders-team.
+	isoParent := t.TempDir()
+	ordersNamedRoot := filepath.Join(isoParent, "orders-team", "wiki")
+	otherRoot := filepath.Join(isoParent, "other-team", "wiki")
+	writeFixture(t, ordersNamedRoot, "hr/holidays.md", "---\ntype: Policy\ntitle: Company Holidays\n---\nAnnual paid holidays.\n")
+	writeFixture(t, otherRoot, "tables/invoices.md", "---\ntype: Table\ntitle: Invoices\n---\nMonthly customer invoices.\n")
+	code, out, errOut = runAt(isoParent, []string{"knp", "--root", ordersNamedRoot, "--root", otherRoot, "search", "--json", "orders"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("fPath isolation search failed: code=%d err=%q", code, errOut)
+	}
+	var mrIso multiRootSearchJSON
+	if err := json.Unmarshal([]byte(out), &mrIso); err != nil {
+		t.Fatalf("invalid isolation JSON: %v", err)
+	}
+	if mrIso.Total != 0 {
+		t.Fatalf("root directory name 'orders-team' must not match query 'orders', got %+v", mrIso)
+	}
+	code, out, errOut = runAt(isoParent, []string{"knp", "--root", ordersNamedRoot, "--root", otherRoot, "search", "--prefix", "orders-team", "--json", "holidays"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("prefix isolation search failed: code=%d err=%q", code, errOut)
+	}
+	if err := json.Unmarshal([]byte(out), &mrIso); err != nil || mrIso.Total != 0 {
+		t.Fatalf("--prefix must only match bundle-relative paths, got %+v", mrIso)
+	}
+}
+
+func TestMultiRootSearchRankingErrorsIsolationAndRoundTrip(t *testing.T) {
+	parent := t.TempDir()
+	dirA := filepath.Join(parent, "root-a")
+	dirB := filepath.Join(parent, "root-b")
+	emptyDir := filepath.Join(parent, "empty")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFixture(t, dirA, "index.md", "---\nokf_version: \"0.3\"\n---\n")
+	writeFixture(t, dirA, "README.md", "# Readme\nNon-concept in v0.3 bundle mentioning aurora.\n")
+	writeFixture(t, dirA, "tables/orders.md", `---
+type: BigQuery Table
+title: Customer Orders
+description: Orders fact table.
+tags: [sales]
+status: stable
+---
+
+Orders processing pipeline.
+`)
+
+	// Root B uses legacy OKF 0.2 with bare superseded_by path resolution.
+	writeFixture(t, dirB, "index.md", "---\nokf_version: \"0.2\"\n---\n")
+	writeFixture(t, dirB, "tables/orders.md", `---
+type: Table
+title: Orders v2
+status: stable
+---
+
+Current orders schema.
+`)
+	writeFixture(t, dirB, "tables/legacy.md", `---
+type: Table
+title: Legacy Orders
+status: deprecated
+superseded_by: tables/orders.md
+---
+
+Deprecated aurora orders schema.
+`)
+	writeFixture(t, dirB, "ops/deploy.md", `---
+type: Playbook
+title: Deploy Runbook
+status: stable
+---
+
+Standard deployment checklist.
+`)
+
+	runAt := func(wd string, args []string) (int, string, string) {
+		var out, errB bytes.Buffer
+		c := Run(args, Env{
+			Out: &out,
+			Err: &errB,
+			Now: func() time.Time { return time.Date(2026, 6, 20, 0, 0, 0, 0, time.UTC) },
+			Wd:  wd,
+		})
+		return c, out.String(), errB.String()
+	}
+
+	// Row #15 + Opus #12: Adding an empty root does NOT change any BM25F score.
+	code, outSolo, errOut := runAt(parent, []string{"knp", "--root", dirA, "search", "--json", "orders"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("solo search failed: code=%d err=%q", code, errOut)
+	}
+	var soloEnv searchJSONEnvelope
+	if err := json.Unmarshal([]byte(outSolo), &soloEnv); err != nil {
+		t.Fatalf("unmarshal solo: %v", err)
+	}
+
+	code, outWithEmpty, errOut := runAt(parent, []string{"knp", "--root", dirA, "--root", emptyDir, "search", "--json", "orders"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("with-empty search failed: code=%d err=%q", code, errOut)
+	}
+	var emptyEnv multiRootSearchJSON
+	if err := json.Unmarshal([]byte(outWithEmpty), &emptyEnv); err != nil {
+		t.Fatalf("unmarshal with-empty: %v", err)
+	}
+	if len(emptyEnv.Roots) != 2 || len(emptyEnv.Results) != 1 || emptyEnv.Results[0].Score != soloEnv.Results[0].Score {
+		t.Fatalf("adding empty root changed score: solo=%.4f withEmpty=%+v", soloEnv.Results[0].Score, emptyEnv)
+	}
+
+	// Opus #12: Adding a non-empty root shifts scores (proving unified corpus).
+	code, outBoth, errOut := runAt(parent, []string{"knp", "--root", dirA, "--root", dirB, "search", "--json", "orders"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("both-roots search failed: code=%d err=%q", code, errOut)
+	}
+	var bothEnv multiRootSearchJSON
+	if err := json.Unmarshal([]byte(outBoth), &bothEnv); err != nil {
+		t.Fatalf("unmarshal both: %v", err)
+	}
+	var rootAScore float64
+	for _, h := range bothEnv.Results {
+		if h.Root == filepath.ToSlash(dirA) && h.Path == "tables/orders.md" {
+			rootAScore = h.Score
+		}
+	}
+	if rootAScore == 0 || rootAScore == soloEnv.Results[0].Score {
+		t.Fatalf("expected non-empty second root to shift root A score (solo=%.4f, unified=%.4f)", soloEnv.Results[0].Score, rootAScore)
+	}
+
+	// Opus #12: Filters (--tag) do NOT alter unified corpus IDF/scores.
+	code, outFiltered, errOut := runAt(parent, []string{"knp", "--root", dirA, "--root", dirB, "search", "--tag", "sales", "--json", "orders"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("filtered multi-root search failed: code=%d err=%q", code, errOut)
+	}
+	var filtEnv multiRootSearchJSON
+	if err := json.Unmarshal([]byte(outFiltered), &filtEnv); err != nil {
+		t.Fatalf("unmarshal filtered: %v", err)
+	}
+	if len(filtEnv.Results) != 1 || filtEnv.Results[0].Score != rootAScore {
+		t.Fatalf("expected filter not to change score: unfiltered=%.4f filtered=%+v", rootAScore, filtEnv.Results)
+	}
+
+	// Row #16: Mixed OKF versions across roots (v0.3 skips README.md; v0.2 resolves bare superseded_by).
+	code, outMixed, errOut := runAt(parent, []string{"knp", "--root", dirA, "--root", dirB, "search", "--json", "aurora"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("mixed-version search failed: code=%d err=%q", code, errOut)
+	}
+	var mixedEnv multiRootSearchJSON
+	if err := json.Unmarshal([]byte(outMixed), &mixedEnv); err != nil {
+		t.Fatalf("unmarshal mixed: %v", err)
+	}
+	if mixedEnv.Total != 1 || mixedEnv.Results[0].Root != filepath.ToSlash(dirB) || mixedEnv.Results[0].Path != "tables/legacy.md" || mixedEnv.Results[0].SupersededBy != "tables/orders.md" {
+		t.Fatalf("mixed-version isolation failed: %+v", mixedEnv)
+	}
+
+	// Row #19: Follow-up workflow round-trip: search --json -> show, and search --paths-only -> show.
+	hit := mixedEnv.Results[0]
+	code, showOut, errOut := runAt(parent, []string{"knp", "--root", hit.Root, "show", "--json", hit.Path})
+	if code != ExitOK || errOut != "" || !strings.Contains(showOut, `"Legacy Orders"`) {
+		t.Fatalf("JSON round-trip show failed: code=%d err=%q out=%s", code, errOut, showOut)
+	}
+	code, pathsOut, errOut := runAt(parent, []string{"knp", "--root", "root-a", "--root", "root-b", "search", "--paths-only", "aurora"})
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("paths-only round-trip search failed: code=%d err=%q", code, errOut)
+	}
+	line := strings.TrimSpace(pathsOut)
+	code, showOut, errOut = runAt(parent, []string{"knp", "--root", "root-b", "show", "--json", line})
+	if code != ExitOK || errOut != "" || !strings.Contains(showOut, `"Legacy Orders"`) {
+		t.Fatalf("paths-only round-trip show failed for line %q: code=%d err=%q out=%s", line, code, errOut, showOut)
+	}
+
+	// Row #9: Nested non-dot roots rejected in both orders with exit 2 and empty stdout.
+	nestedChild := filepath.Join(dirA, "nested-wiki")
+	writeFixture(t, nestedChild, "n.md", "---\ntype: Note\n---\nNested.\n")
+	for _, pair := range [][]string{{dirA, nestedChild}, {nestedChild, dirA}} {
+		c, o, e := runAt(parent, []string{"knp", "--root", pair[0], "--root", pair[1], "search", "orders"})
+		if c != ExitUsage || o != "" || !strings.Contains(e, "overlapping bundle roots") {
+			t.Fatalf("nested roots %v expected exit 2 + overlapping error, got code=%d out=%q err=%q", pair, c, o, e)
+		}
+	}
+
+	// Row #10: External dir symlink inside dirA pointing to dirB is allowed and indexed once.
+	if runtime.GOOS != "windows" {
+		symB := filepath.Join(dirA, "sym-b")
+		if err := os.Symlink(dirB, symB); err != nil {
+			t.Fatal(err)
+		}
+		c, o, e := runAt(parent, []string{"knp", "--root", dirA, "--root", symB, "search", "--json", "deploy"})
+		if c != ExitOK || e != "" {
+			t.Fatalf("external dir symlink search failed: code=%d err=%q", c, e)
+		}
+		var symEnv multiRootSearchJSON
+		if err := json.Unmarshal([]byte(o), &symEnv); err != nil || symEnv.Total != 1 {
+			t.Fatalf("expected deploy indexed exactly once, got %+v", symEnv)
+		}
+	}
+
+	// Row #14: Missing second root and regular-file root -> exit 2, BundleIOError format, empty stdout.
+	missingDir := filepath.Join(parent, "does-not-exist")
+	regFile := filepath.Join(dirA, "README.md")
+	for _, bad := range []string{missingDir, regFile} {
+		c, o, e := runAt(parent, []string{"knp", "--root", dirA, "--root", bad, "search", "orders"})
+		if c != ExitUsage || o != "" || !strings.Contains(e, "cannot open bundle root") {
+			t.Fatalf("bad root %q expected exit 2 + BundleIOError, got code=%d out=%q err=%q", bad, c, o, e)
+		}
+	}
+
+	// Row #17: --help succeeds even with missing or multiple --root values.
+	for _, args := range [][]string{
+		{"knp", "--root", missingDir, "search", "--help"},
+		{"knp", "--root", missingDir, "--root", dirB, "search", "--help"},
+		{"knp", "--root", missingDir, "--root", dirB, "list", "--help"},
+		{"knp", "--root", missingDir, "--root", dirB, "show", "--help"},
+		{"knp", "--root", missingDir, "--root", dirB, "validate", "--help"},
+	} {
+		if c, _, _ := runAt(parent, args); c != ExitOK {
+			t.Fatalf("%v expected exit 0, got %d", args, c)
+		}
+	}
+
+	// Row #18 (Opus #7): Non-search commands reject >1 --root by count (no filesystem access, even on duplicate or missing roots).
+	for _, prog := range []string{"knp", "knopher"} {
+		for _, sub := range []string{"list", "show", "read", "links", "neighbors", "related", "graph", "stats", "validate"} {
+			// Test with missing roots to prove no filesystem access occurs.
+			args := []string{prog, "--root", missingDir, "--root", missingDir + "2", sub}
+			c, o, e := runAt(parent, args)
+			if c != ExitUsage || o != "" || !strings.HasPrefix(e, prog+" ") || !strings.Contains(e, "multiple --root values are only supported by 'search'") {
+				t.Fatalf("%v expected exit 2 + branded single-root error, got code=%d out=%q err=%q", args, c, o, e)
+			}
+			// Also verify duplicate valid roots are rejected by count on non-search commands.
+			dupArgs := []string{prog, "--root", dirA, "--root", dirA, sub}
+			c, o, e = runAt(parent, dupArgs)
+			if c != ExitUsage || o != "" || !strings.Contains(e, "multiple --root values are only supported by 'search'") {
+				t.Fatalf("%v expected exit 2 by flag count, got code=%d out=%q err=%q", dupArgs, c, o, e)
+			}
+		}
+	}
+
+	// Opus #13: Misplaced --root after 'search' gives targeted hint; '-- --root' searches literally.
+	for _, args := range [][]string{
+		{"knp", "search", "--root", dirA, "orders"},
+		{"knp", "search", "orders", "--root=" + dirA},
+		{"knp", "search", "-root", dirA, "orders"},
+		{"knopher", "search", "-root=" + dirA, "orders"},
+	} {
+		c, o, e := runAt(parent, args)
+		wantHint := fmt.Sprintf("--root is a global flag; place it before the command: %s --root A --root B search QUERY", args[0])
+		if c != ExitUsage || o != "" || !strings.Contains(e, wantHint) {
+			t.Fatalf("misplaced --root %v expected exit 2 + hint, got code=%d out=%q err=%q", args, c, o, e)
+		}
+	}
+	if c, _, e := runAt(parent, []string{"knp", "--root", dirA, "search", "--", "--root"}); c != ExitOK || e != "" {
+		t.Fatalf("literal '-- --root' query expected exit 0, got code=%d err=%q", c, e)
+	}
+
+	// Multi-root empty query hint.
+	c, o, e := runAt(parent, []string{"knp", "--root", dirA, "--root", dirB, "search"})
+	if c != ExitUsage || o != "" || !strings.Contains(e, "knp --root DIR list") {
+		t.Fatalf("multi-root empty query expected exit 2 + '--root DIR list' hint, got code=%d out=%q err=%q", c, o, e)
+	}
+}
+
+func BenchmarkColdScanMultiRoot1000Notes(b *testing.B) {
+	const numRoots = 4
+	const notesPerRoot = 250
+	roots := make([]string, numRoots)
+	for r := 0; r < numRoots; r++ {
+		dir := b.TempDir()
+		roots[r] = dir
+		rootIndex := fmt.Sprintf("---\nokf_version: \"0.3\"\ntitle: Synthetic Vault %d\n---\n", r)
+		if err := os.WriteFile(filepath.Join(dir, "index.md"), []byte(rootIndex), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		for i := 0; i < notesPerRoot; i++ {
+			sub := fmt.Sprintf("domain-%02d", i%10)
+			fullDir := filepath.Join(dir, sub)
+			if err := os.MkdirAll(fullDir, 0o755); err != nil {
+				b.Fatal(err)
+			}
+			target := fmt.Sprintf("../domain-%02d/note-%04d.md", (i+1)%10, (i+1)%notesPerRoot)
+			content := fmt.Sprintf(`---
+type: Concept
+title: Synthetic Concept %d-%04d
+description: Synthetic benchmark note %d in root %d covering revenue and orders.
+tags: [bench, domain-%02d]
+status: stable
+generated: { by: "bench/gen", at: "2026-06-01T00:00:00Z" }
+verified: { by: "human:bench", at: "2026-06-10T00:00:00Z" }
+stale_after: "2026-12-31T00:00:00Z"
+---
+
+# Overview
+
+This is synthetic note %04d in vault %d. It links to [next note](%s).
+
+## Details
+
+Some detailed operational text about billing, orders, latency, and freshness metrics.
+`, r, i, i, r, i%10, i, r, target)
+			if err := os.WriteFile(filepath.Join(fullDir, fmt.Sprintf("note-%04d.md", i)), []byte(content), 0o644); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+
+	args := []string{"knopher"}
+	for _, r := range roots {
+		args = append(args, "--root", r)
+	}
+	args = append(args, "search", "revenue latency", "--json")
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		code, _, errOut := runCLI(args, nil)
+		if code != ExitOK {
+			b.Fatalf("multi-root benchmark search failed code=%d err=%s", code, errOut)
 		}
 	}
 }

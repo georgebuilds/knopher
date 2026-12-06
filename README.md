@@ -37,7 +37,7 @@ CGO_ENABLED=0 go install ./cmd/...
 
 Global flags are accepted before the subcommand:
 
-- `--root DIR`: Bundle root directory. Resolution precedence: `--root` > `$KNOPHER_ROOT` > `$OKF_ROOT` > walk up from CWD (stopping at `.git`) for an `index.md` declaring `okf_version` > `.`.
+- `--root DIR`: Bundle root directory; repeatable for `search` (e.g. `knopher --root ./docs/wiki --root ~/shared-wiki search "orders"`). Resolution precedence: `--root` > `$KNOPHER_ROOT` > `$OKF_ROOT` > walk up from CWD (stopping at `.git`) for an `index.md` declaring `okf_version` > `.`. `$KNOPHER_ROOT` and `$OKF_ROOT` remain single literal directory paths; commands other than `search` require a single root.
 - `--as-of RFC3339`: Reference UTC timestamp (`RFC3339` or `YYYY-MM-DD`) for deterministic `stale_after` checks. Defaults to `$KNOPHER_AS_OF`, then `$LEAFCUTTER_AS_OF`, otherwise the current UTC clock.
 
 Invoking via `knp` behaves identically to `knopher`, and help text, usage strings, and error hints automatically reflect whichever binary or symlink name was invoked.
@@ -47,6 +47,9 @@ Invoking via `knp` behaves identically to `knopher`, and help text, usage string
 ```sh
 # Ranked BM25F search across path, title, tags, description, and body
 knopher search [--limit 8] [--prefix DIR/] [--type TYPE] [--tag TAG] [--status STATUS] [--current] [--paths-only] [--json] QUERY
+
+# Multi-root unified-corpus BM25F search across disjoint bundles (repeatable global --root)
+knopher --root ./docs/wiki --root ~/shared-wiki search [--current] [--paths-only] [--json] QUERY
 
 # Frontmatter-only catalog and TOC (skips body scanning for speed)
 knopher list [--prefix DIR/] [--type TYPE] [--tag TAG] [--status STATUS] [--active] [--deprecated] [--stale] [--fresh] [--unverified] [--group-by none|dir|type] [--paths-only] [--json]
@@ -106,12 +109,12 @@ Checking links in Markdown files outside the bundle (such as a repository's `AGE
 
 ### Output and exit codes
 
-- Bundle-relative paths are always slash-separated in both text and JSON output.
-- `stdout` carries command output only (`--json` always emits valid JSON on `stdout`). Lifecycle, truncation, and skipped-deprecated advisories in text mode and CLI errors are written to `stderr`.
+- Paths are slash-separated and relative to their bundle root. When more than one `--root` is passed to `search`, concepts are ranked in one unified BM25F corpus (filters do not alter corpus IDF, duplicated content across roots increases term frequency/df, and `--limit`/`total` apply globally), text output prefixes each hit with `[<root>]`, `--paths-only` prints root-joined filesystem paths (`./...` for the working directory), and `--json` emits deduplicated `roots` plus per-hit `root` so callers can follow up with `knopher --root <root> show <path>`.
+- `stdout` is strictly parseable (`--json` always emits valid JSON on `stdout`). Lifecycle, truncation, and skipped-deprecated advisories in text mode and CLI errors are written to `stderr`.
 - Exit codes:
   - `0`: Success (including 0 matches in `search` and `list`).
   - `1`: Validation failure (`validate`), or missing/ambiguous target or `superseded_by` cycle (`show`, `links`, `read`, `neighbors`).
-  - `2`: Invalid CLI flags, malformed `--as-of`, unreadable `--root`, or fatal bundle I/O error.
+  - `2`: Invalid CLI flags, malformed `--as-of`, unreadable/overlapping `--root`, or fatal bundle I/O error.
 
 ## Development
 
