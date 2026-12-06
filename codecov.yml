@@ -1,0 +1,16 @@
+# Non-blocking Codecov configuration: uploads coverage for tracking and the
+# README badge without posting PR status checks, annotations, or comments.
+# All Go packages (including cmd/knopher and cmd/knp) are unit-tested, so no
+# ignore rules are needed.
+
+coverage:
+  status:
+    project:
+      default: off
+    patch:
+      default: off
+
+comment: false
+
+github_checks:
+  annotations: false
