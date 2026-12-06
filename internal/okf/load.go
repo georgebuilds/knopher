@@ -418,6 +418,9 @@ func parseMarkdownFile(root *os.Root, relPath string, mode VersionMode, asOf tim
 				Line:     1,
 				Message:  "log.md must not have frontmatter",
 			})
+			if !skipBodyScan {
+				doc.Scan = mdscan.Scan(raw, 0, 1)
+			}
 			return doc, diags
 		}
 		doc.HasFrontmatter = fmDoc.HasFrontmatter
@@ -482,6 +485,7 @@ func parseMarkdownFile(root *os.Root, relPath string, mode VersionMode, asOf tim
 				Line:     1,
 				Message:  "subdirectory index.md must not have frontmatter",
 			})
+			doc.Scan = mdscan.Scan(raw, 0, 1)
 			return doc, diags
 		}
 		doc.HasFrontmatter = fmDoc.HasFrontmatter
@@ -1046,6 +1050,14 @@ func extractConceptFields(c *Concept, root *frontmatter.Node, mode VersionMode, 
 					} else {
 						src.LastModified = &ts
 					}
+				} else {
+					*diags = append(*diags, Diagnostic{
+						Code:     CodeInvalidTimestamp,
+						Severity: SeverityWarning,
+						Path:     c.Path,
+						Line:     lmEntry.KeyLine,
+						Message:  fmt.Sprintf("invalid sources[].last_modified (%s)", lmEntry.Value.TypeName()),
+					})
 				}
 			}
 			if uw := item.Get("usage_window"); uw != nil && !uw.IsEmpty() {
@@ -1242,6 +1254,14 @@ func validateUsageWindow(filePath string, node *frontmatter.Node, diags *[]Diagn
 						Message:  fmt.Sprintf("invalid usage_window.%s timestamp %q", key, s),
 					})
 				}
+			} else {
+				*diags = append(*diags, Diagnostic{
+					Code:     CodeInvalidTimestamp,
+					Severity: SeverityWarning,
+					Path:     filePath,
+					Line:     e.KeyLine,
+					Message:  fmt.Sprintf("invalid usage_window.%s (%s)", key, e.Value.TypeName()),
+				})
 			}
 		}
 	}

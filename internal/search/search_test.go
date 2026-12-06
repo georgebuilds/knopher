@@ -219,13 +219,21 @@ func TestSearchPrefixEmptyQueryUnknownStatusAndFallbackSnippets(t *testing.T) {
 		t.Fatalf("expected 0 hits on punctuation query, got %+v", resp)
 	}
 
-	// Prefix filter narrows to cost/ and falls back to truncated description snippet.
-	resp := Search(docs, "budgets", Options{Prefix: "cost", MaxSnippetLen: 80})
-	if resp.Total != 1 || resp.Hits[0].Path != "cost/budgets.md" {
-		t.Fatalf("prefix filter got %+v", resp)
+	// Prefix filter narrows to cost/ (including leading ./ forms) and falls back to truncated description snippet.
+	for _, pfx := range []string{"cost", "cost/", "/cost", "./cost", "./cost/"} {
+		resp := Search(docs, "budgets", Options{Prefix: pfx, MaxSnippetLen: 80})
+		if resp.Total != 1 || resp.Hits[0].Path != "cost/budgets.md" {
+			t.Fatalf("prefix %q filter got %+v", pfx, resp)
+		}
+		if !strings.HasSuffix(resp.Hits[0].Snippet, "...") || len(resp.Hits[0].Snippet) > 90 {
+			t.Fatalf("expected truncated description fallback snippet for %q, got %q", pfx, resp.Hits[0].Snippet)
+		}
 	}
-	if !strings.HasSuffix(resp.Hits[0].Snippet, "...") || len(resp.Hits[0].Snippet) > 90 {
-		t.Fatalf("expected truncated description fallback snippet, got %q", resp.Hits[0].Snippet)
+	if resp := Search(docs, "budgets", Options{Prefix: "./"}); resp.Total != 2 {
+		t.Fatalf("prefix ./ should match all docs, got %+v", resp)
+	}
+	if resp := Search(docs, "budgets", Options{Prefix: "../cost"}); resp.Total != 0 {
+		t.Fatalf("escaping prefix ../cost should match 0 docs, got %+v", resp)
 	}
 
 	// Unknown status is excluded by --current and demoted below stable otherwise.

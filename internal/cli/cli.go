@@ -611,9 +611,17 @@ func matchesPrefix(relPath, prefix string) bool {
 	if prefix == "" {
 		return true
 	}
-	pfx := strings.TrimPrefix(strings.TrimSpace(prefix), "/")
-	if pfx == "" || pfx == "." {
+	pfx := strings.ReplaceAll(strings.TrimSpace(prefix), "\\", "/")
+	pfx = strings.TrimPrefix(pfx, "/")
+	if pfx == "" {
 		return true
+	}
+	pfx = path.Clean(pfx)
+	if pfx == "." {
+		return true
+	}
+	if pfx == ".." || strings.HasPrefix(pfx, "../") {
+		return false
 	}
 	if !strings.HasSuffix(pfx, "/") {
 		pfx += "/"

@@ -888,6 +888,21 @@ func TestCLIComprehensiveCoverage(t *testing.T) {
 	if c, out, _ := runCLI([]string{"knp", "--root", dir, "show", "--outline", "."}, nil); c != ExitOK || !strings.Contains(out, "Path: index.md") {
 		t.Fatalf("show '.' root index failed: c=%d out=%q", c, out)
 	}
+
+	// Leading `./` prefix works identically in search, list, and graph, and headings containing `/` resolve cleanly.
+	writeFixture(t, dir, "tables/slash.md", "---\ntype: Guide\ntitle: Slash Headings\n---\n\n## CI/CD\n\nPipeline details.\n")
+	if c, out, _ := runCLI([]string{"knp", "--root", dir, "search", "--prefix", "./tables", "--paths-only", "orders"}, nil); c != ExitOK || !strings.Contains(out, "tables/orders.md") || strings.Contains(out, "playbooks/") {
+		t.Fatalf("search --prefix ./tables failed: c=%d out=%q", c, out)
+	}
+	if c, out, _ := runCLI([]string{"knp", "--root", dir, "list", "--prefix", "./tables/", "--paths-only"}, nil); c != ExitOK || !strings.Contains(out, "tables/orders.md") || strings.Contains(out, "playbooks/") {
+		t.Fatalf("list --prefix ./tables/ failed: c=%d out=%q", c, out)
+	}
+	if c, out, _ := runCLI([]string{"knp", "--root", dir, "graph", "--json", "--prefix", "./tables"}, nil); c != ExitOK || !strings.Contains(out, "tables/orders.md") || strings.Contains(out, "playbooks/") {
+		t.Fatalf("graph --prefix ./tables failed: c=%d out=%q", c, out)
+	}
+	if c, out, errOut := runCLI([]string{"knp", "--root", dir, "show", "tables/slash.md#CI/CD"}, nil); c != ExitOK || !strings.Contains(out, "Pipeline details.") {
+		t.Fatalf("show heading with '/' failed: c=%d out=%q err=%q", c, out, errOut)
+	}
 }
 
 func BenchmarkColdScan1000Notes(b *testing.B) {

@@ -933,3 +933,81 @@ func hasDiag(diags []Diagnostic, code string, sev Severity, p string) bool {
 	}
 	return false
 }
+
+func TestNonStringTimestampsSubdirIndexScanAndExternalRootEscape(t *testing.T) {
+	parent := t.TempDir()
+	wiki := filepath.Join(parent, "wiki")
+
+	writeFile(t, parent, "outside.md", "# Outside\n")
+	if err := os.MkdirAll(filepath.Join(parent, "dir-as.md"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, wiki, "index.md", "---\nokf_version: \"0.3\"\n---\n")
+	// Non-string sources[].last_modified and usage_window.{from,to} must emit okf/invalid-timestamp.
+	writeFile(t, wiki, "sub/concept.md", `---
+type: Metric
+title: Concept
+sources:
+  - resource: https://example.com/src
+    last_modified: 2026
+usage_window:
+  from: {}
+  to: 2026
+---
+# Concept
+`)
+	// Subdirectory index.md and log.md with leading '---' (unterminated frontmatter) must still scan body links.
+	writeFile(t, wiki, "sub/index.md", "---\n# Sub Index\n\n* [Concept](concept.md)\n* [Broken](nope.md)\n")
+	writeFile(t, wiki, "log.md", "---\n# Log\n\nSee [broken log link](missing-from-log.md).\n")
+
+	extFile := filepath.Join(parent, "EXT.md")
+	writeFile(t, parent, "EXT.md", "# Ext\n\n[escape](/../outside.md)\n[unreadable](dir-as.md#frag)\n")
+
+	b, err := Load(wiki, LoadOptions{
+		AsOf: time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC),
+		Policy: Policy{
+			CheckIndexCoverage: true,
+			CheckLinksFrom:     []string{extFile},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	// 1. Expect 3 okf/invalid-timestamp warnings on sub/concept.md (last_modified, from, to).
+	tsCount := 0
+	for _, d := range b.Diagnostics {
+		if d.Code == CodeInvalidTimestamp && d.Path == "sub/concept.md" {
+			tsCount++
+		}
+	}
+	if tsCount != 3 {
+		t.Errorf("expected 3 okf/invalid-timestamp diagnostics on sub/concept.md, got %d: %#v", tsCount, b.Diagnostics)
+	}
+
+	// 2. sub/index.md and log.md scanned despite fmErr: broken links caught, and sub/concept.md is NOT falsely unindexed.
+	if !hasDiag(b.Diagnostics, CodeUnresolvedLink, SeverityWarning, "sub/index.md") {
+		t.Errorf("expected unresolved link warning from sub/index.md despite fmErr; got %#v", b.Diagnostics)
+	}
+	if !hasDiag(b.Diagnostics, CodeUnresolvedLink, SeverityWarning, "log.md") {
+		t.Errorf("expected unresolved link warning from log.md despite fmErr; got %#v", b.Diagnostics)
+	}
+	if hasDiag(b.Diagnostics, CodePolicyUnindexedConcept, SeverityWarning, "sub/index.md") {
+		t.Errorf("sub/index.md links concept.md and must not emit policy/unindexed-concept; got %#v", b.Diagnostics)
+	}
+
+	// 3. External root-relative escape and unreadable .md dir target both emit policy/external-broken-link (no broken-fragment).
+	extSlash := filepath.ToSlash(extFile)
+	extBrokenLinks := 0
+	for _, d := range b.Diagnostics {
+		if d.Path == extSlash && d.Code == CodePolicyExternalBrokenLink {
+			extBrokenLinks++
+		}
+		if d.Path == extSlash && d.Code == CodePolicyExternalBrokenFragment {
+			t.Errorf("unexpected policy/external-broken-fragment for unreadable target: %+v", d)
+		}
+	}
+	if extBrokenLinks != 2 {
+		t.Errorf("expected 2 policy/external-broken-link diagnostics on EXT.md, got %d: %#v", extBrokenLinks, b.Diagnostics)
+	}
+}

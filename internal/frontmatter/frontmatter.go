@@ -1036,24 +1036,20 @@ func (p *parser) parseBlockScalar(header string, parentIndent, lineNum, col int)
 				}
 			}
 		} else {
-			// Folded scalar '>'.
+			// Folded scalar '>' (YAML 1.2 §8.1.3).
+			hasContent := false
 			prevMoreIndented := false
 			prevBlank := false
-			for i, cl := range collected {
+			for _, cl := range collected {
 				if cl.blank {
-					if i > 0 && !prevBlank && !prevMoreIndented {
-						// First blank line after normal text becomes one newline (not two).
-					}
-					if i > 0 {
-						out.WriteByte('\n')
-					}
+					out.WriteByte('\n')
 					prevBlank = true
 					continue
 				}
 				moreIndented := len(cl.text) > 0 && (cl.text[0] == ' ' || cl.text[0] == '\t')
-				if i > 0 {
+				if hasContent {
 					if prevBlank {
-						if prevMoreIndented {
+						if prevMoreIndented || moreIndented {
 							out.WriteByte('\n')
 						}
 					} else if prevMoreIndented || moreIndented {
@@ -1063,6 +1059,7 @@ func (p *parser) parseBlockScalar(header string, parentIndent, lineNum, col int)
 					}
 				}
 				out.WriteString(cl.text)
+				hasContent = true
 				prevBlank = false
 				prevMoreIndented = moreIndented
 			}
@@ -1745,10 +1742,21 @@ func parsePlainScalar(raw string, line, col int) (*Node, error) {
 
 func parseCoreInt(s string) (int64, bool) {
 	if strings.HasPrefix(s, "0x") && len(s) > 2 {
+		for i := 2; i < len(s); i++ {
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return 0, false
+			}
+		}
 		v, err := strconv.ParseInt(s[2:], 16, 64)
 		return v, err == nil
 	}
 	if strings.HasPrefix(s, "0o") && len(s) > 2 {
+		for i := 2; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '7' {
+				return 0, false
+			}
+		}
 		v, err := strconv.ParseInt(s[2:], 8, 64)
 		return v, err == nil
 	}

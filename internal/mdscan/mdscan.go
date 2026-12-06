@@ -473,6 +473,10 @@ func Scan(src []byte, bodyStart int, bodyStartLine int) Result {
 			flushRun()
 			inParagraph = false
 			paraLines = nil
+			if inTable {
+				res.Tables = append(res.Tables, curTable)
+				inTable = false
+			}
 			if endIdx := strings.Index(rest[4:], "-->"); endIdx >= 0 {
 				rem := rest[4+endIdx+3:]
 				if !isBlank(rem) {
@@ -561,7 +565,9 @@ func finalizeHeadings(headings []Heading, totalBytes, lastLine int) {
 	}
 
 	slugCounts := make(map[string]int)
+	usedSlugs := make(map[string]bool)
 	pathCounts := make(map[string]int)
+	usedPaths := make(map[string]bool)
 	type stackEntry struct {
 		level int
 		slug  string
@@ -576,12 +582,26 @@ func finalizeHeadings(headings []Heading, totalBytes, lastLine int) {
 			h.BaseSlug = base
 		}
 
-		if count := slugCounts[base]; count == 0 {
-			h.Slug = base
+		slug := base
+		if usedSlugs[slug] {
+			n := slugCounts[base]
+			if n == 0 {
+				n = 1
+			}
+			for {
+				cand := fmt.Sprintf("%s-%d", base, n)
+				if !usedSlugs[cand] {
+					slug = cand
+					slugCounts[base] = n + 1
+					break
+				}
+				n++
+			}
 		} else {
-			h.Slug = fmt.Sprintf("%s-%d", base, count)
+			slugCounts[base] = 1
 		}
-		slugCounts[base]++
+		usedSlugs[slug] = true
+		h.Slug = slug
 
 		for len(stack) > 0 && stack[len(stack)-1].level >= h.Level {
 			stack = stack[:len(stack)-1]
@@ -592,11 +612,26 @@ func finalizeHeadings(headings []Heading, totalBytes, lastLine int) {
 		for k, st := range stack {
 			parts[k] = st.slug
 		}
-		secPath := strings.Join(parts, "/")
-		if count := pathCounts[secPath]; count > 0 {
-			secPath = fmt.Sprintf("%s-%d", secPath, count)
+		basePath := strings.Join(parts, "/")
+		secPath := basePath
+		if usedPaths[secPath] {
+			n := pathCounts[basePath]
+			if n == 0 {
+				n = 1
+			}
+			for {
+				cand := fmt.Sprintf("%s-%d", basePath, n)
+				if !usedPaths[cand] {
+					secPath = cand
+					pathCounts[basePath] = n + 1
+					break
+				}
+				n++
+			}
+		} else {
+			pathCounts[basePath] = 1
 		}
-		pathCounts[strings.Join(parts, "/")]++
+		usedPaths[secPath] = true
 		h.SectionPath = secPath
 	}
 
@@ -677,7 +712,6 @@ func ResolveHeading(headings []Heading, query string) (Heading, []Heading, error
 		if len(matches) > 1 {
 			return Heading{}, matches, ErrAmbiguousHeading
 		}
-		return Heading{}, headings, ErrHeadingNotFound
 	}
 
 	// 2. Match against BaseSlug or normalized Text (detecting duplicates as ambiguous!).
@@ -1226,14 +1260,17 @@ func renderHeading(raw string) (rendered string, plain string) {
 			i += run
 			continue
 		}
-		// Inline HTML tag `<...>` stripped.
+		// URI autolink `<scheme:...>` unwrapped to its literal URI text;
+		// inline HTML tags `<...>` stripped.
 		if ch == '<' {
-			if gt := strings.IndexByte(raw[i+1:], '>'); gt >= 0 {
-				tag := raw[i+1 : i+1+gt]
-				if len(tag) > 0 && (tag[0] == '/' || tag[0] == '!' || (tag[0] >= 'a' && tag[0] <= 'z') || (tag[0] >= 'A' && tag[0] <= 'Z')) {
-					i = i + 1 + gt + 1
-					continue
-				}
+			if uri, end, ok := parseURIAutolink(raw, i); ok {
+				b.WriteString(uri)
+				i = end
+				continue
+			}
+			if end, ok := parseHTMLTag(raw, i); ok {
+				i = end
+				continue
 			}
 		}
 		// Inline/reference link or image unwrapped to its label text.
@@ -1383,17 +1420,29 @@ func scanInlineRun(runLines []inlineRunLine, res *Result, pendingRefs *[]pending
 			continue
 		}
 
-		// Inline HTML tag: extract manual `id="..."` or `name="..."` anchor if present.
-		if ch == '<' && i+1 < len(text) && ((text[i+1] >= 'a' && text[i+1] <= 'z') || (text[i+1] >= 'A' && text[i+1] <= 'Z')) {
-			if gt := strings.IndexByte(text[i+1:], '>'); gt >= 0 {
-				tagBody := text[i+1 : i+1+gt]
+		// URI autolink `<https://...>` (CommonMark §6.5).
+		if ch == '<' {
+			if uri, end, ok := parseURIAutolink(text, i); ok {
+				res.Links = append(res.Links, Link{
+					Target: uri,
+					Text:   uri,
+					Line:   lineAt(i),
+				})
+				i = end
+				continue
+			}
+		}
+
+		// Inline HTML open tag: extract manual `id="..."` or `name="..."` anchor if present.
+		if ch == '<' {
+			if end, tagBody, ok := parseHTMLOpenTag(text, i); ok {
 				if anchorName, ok := extractHTMLAnchorAttr(tagBody); ok {
 					res.Anchors = append(res.Anchors, Anchor{
 						Name: anchorName,
 						Line: lineAt(i),
 					})
 				}
-				i = i + 1 + gt + 1
+				i = end
 				continue
 			}
 		}
@@ -1414,8 +1463,8 @@ func scanInlineRun(runLines []inlineRunLine, res *Result, pendingRefs *[]pending
 
 		// Skip wikilinks `[[...]]` explicitly (OKF §6.1: not links).
 		if ch == '[' && i+1 < len(text) && text[i+1] == '[' {
-			if closeWiki := strings.Index(text[i+2:], "]]"); closeWiki >= 0 {
-				i = i + 2 + closeWiki + 2
+			if endWiki, ok := parseWikilink(text, i); ok {
+				i = endWiki
 				continue
 			}
 		}
@@ -1484,7 +1533,9 @@ func scanInlineRun(runLines []inlineRunLine, res *Result, pendingRefs *[]pending
 				}
 
 				// Shortcut reference link: `[label]` (resolved later only if a refDef matches).
-				if strings.TrimSpace(labelText) != "" && (next >= len(text) || text[next] != ':') {
+				// CommonMark §4.7 forbids unescaped '[' in link labels; avoid swallowing nested links.
+				rawLabel := text[bracketPos+1 : textEnd]
+				if strings.TrimSpace(labelText) != "" && !containsUnescapedOpenBracket(rawLabel) && (next >= len(text) || text[next] != ':') {
 					*pendingRefs = append(*pendingRefs, pendingRefLink{
 						label:   labelText,
 						text:    labelText,
@@ -1500,6 +1551,207 @@ func scanInlineRun(runLines []inlineRunLine, res *Result, pendingRefs *[]pending
 		i++
 	}
 	return false
+}
+
+// parseWikilink matches single-line `[[target]]` spans without nested brackets
+// and not immediately followed by `(` or `[` (which form regular Markdown links).
+func parseWikilink(s string, start int) (int, bool) {
+	if start+4 > len(s) || s[start] != '[' || s[start+1] != '[' {
+		return 0, false
+	}
+	for i := start + 2; i < len(s); i++ {
+		ch := s[i]
+		if ch == '\n' || ch == '[' {
+			return 0, false
+		}
+		if ch == ']' {
+			if i > start+2 && i+1 < len(s) && s[i+1] == ']' {
+				after := i + 2
+				if after < len(s) && (s[after] == '(' || s[after] == '[') {
+					return 0, false
+				}
+				return after, true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+func containsUnescapedOpenBracket(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if s[i] == '`' {
+			run := 0
+			for i+run < len(s) && s[i+run] == '`' {
+				run++
+			}
+			if closePos := findClosingBackticks(s, i+run, run); closePos >= 0 {
+				i = closePos + run - 1
+				continue
+			}
+			i += run - 1
+			continue
+		}
+		if s[i] == '[' {
+			return true
+		}
+	}
+	return false
+}
+
+// parseURIAutolink parses a CommonMark §6.5 URI autolink `<scheme:path>`.
+func parseURIAutolink(s string, start int) (uri string, end int, ok bool) {
+	if start+4 > len(s) || s[start] != '<' {
+		return "", 0, false
+	}
+	i := start + 1
+	if !isASCIILetter(s[i]) {
+		return "", 0, false
+	}
+	i++
+	schemeLen := 1
+	for i < len(s) && schemeLen < 32 && (isASCIILetter(s[i]) || (s[i] >= '0' && s[i] <= '9') || s[i] == '+' || s[i] == '.' || s[i] == '-') {
+		i++
+		schemeLen++
+	}
+	if schemeLen < 2 || i >= len(s) || s[i] != ':' {
+		return "", 0, false
+	}
+	i++
+	for i < len(s) {
+		ch := s[i]
+		if ch == '>' {
+			return s[start+1 : i], i + 1, true
+		}
+		if ch <= 0x20 || ch == 0x7f || ch == '<' {
+			return "", 0, false
+		}
+		i++
+	}
+	return "", 0, false
+}
+
+// parseHTMLOpenTag validates a CommonMark §6.6 HTML open tag starting at s[start] == '<'.
+func parseHTMLOpenTag(s string, start int) (end int, tagBody string, ok bool) {
+	if start+2 >= len(s) || s[start] != '<' || !isASCIILetter(s[start+1]) {
+		return 0, "", false
+	}
+	i := start + 2
+	for i < len(s) && (isASCIILetter(s[i]) || (s[i] >= '0' && s[i] <= '9') || s[i] == '-') {
+		i++
+	}
+	for i < len(s) {
+		ws := 0
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n') {
+			i++
+			ws++
+		}
+		if i >= len(s) {
+			return 0, "", false
+		}
+		if s[i] == '>' {
+			return i + 1, s[start+1 : i], true
+		}
+		if s[i] == '/' {
+			if i+1 < len(s) && s[i+1] == '>' {
+				return i + 2, s[start+1 : i+1], true
+			}
+			return 0, "", false
+		}
+		if ws == 0 {
+			return 0, "", false
+		}
+		// Attribute name: [a-zA-Z_:][a-zA-Z0-9_.:-]*
+		if !(isASCIILetter(s[i]) || s[i] == '_' || s[i] == ':') {
+			return 0, "", false
+		}
+		i++
+		for i < len(s) && (isASCIILetter(s[i]) || (s[i] >= '0' && s[i] <= '9') || s[i] == '_' || s[i] == '.' || s[i] == ':' || s[i] == '-') {
+			i++
+		}
+		// Optional attribute value specification.
+		save := i
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n') {
+			i++
+		}
+		if i < len(s) && s[i] == '=' {
+			i++
+			for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n') {
+				i++
+			}
+			if i >= len(s) {
+				return 0, "", false
+			}
+			if s[i] == '"' || s[i] == '\'' {
+				q := s[i]
+				i++
+				for i < len(s) && s[i] != q {
+					i++
+				}
+				if i >= len(s) {
+					return 0, "", false
+				}
+				i++
+			} else {
+				valStart := i
+				for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '"' && s[i] != '\'' && s[i] != '=' && s[i] != '<' && s[i] != '>' && s[i] != '`' {
+					i++
+				}
+				if i == valStart {
+					return 0, "", false
+				}
+			}
+		} else {
+			i = save
+		}
+	}
+	return 0, "", false
+}
+
+// parseHTMLTag validates an inline HTML open tag, closing tag, comment, or declaration.
+func parseHTMLTag(s string, start int) (int, bool) {
+	if start+2 >= len(s) || s[start] != '<' {
+		return 0, false
+	}
+	if strings.HasPrefix(s[start:], "<!--") {
+		if endIdx := strings.Index(s[start+4:], "-->"); endIdx >= 0 {
+			return start + 4 + endIdx + 3, true
+		}
+		return 0, false
+	}
+	if s[start+1] == '!' {
+		if gt := strings.IndexByte(s[start+2:], '>'); gt >= 0 {
+			return start + 2 + gt + 1, true
+		}
+		return 0, false
+	}
+	if s[start+1] == '/' {
+		i := start + 2
+		if i >= len(s) || !isASCIILetter(s[i]) {
+			return 0, false
+		}
+		i++
+		for i < len(s) && (isASCIILetter(s[i]) || (s[i] >= '0' && s[i] <= '9') || s[i] == '-') {
+			i++
+		}
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n') {
+			i++
+		}
+		if i < len(s) && s[i] == '>' {
+			return i + 1, true
+		}
+		return 0, false
+	}
+	end, _, ok := parseHTMLOpenTag(s, start)
+	return end, ok
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 // extractHTMLAnchorAttr extracts the value of an `id="..."` or `name="..."` attribute from an HTML tag body.

@@ -2,6 +2,7 @@ package search
 
 import (
 	"math"
+	"path"
 	"sort"
 	"strings"
 	"unicode"
@@ -248,13 +249,20 @@ func Search(docs []Document, query string, opts Options) Response {
 
 func matchesFilters(d *Document, opts Options) bool {
 	if opts.Prefix != "" {
-		pfx := strings.TrimPrefix(strings.TrimSpace(opts.Prefix), "/")
-		if pfx != "" && pfx != "." {
-			if !strings.HasSuffix(pfx, "/") {
-				pfx += "/"
-			}
-			if !strings.HasPrefix(d.Path, pfx) {
+		pfx := strings.ReplaceAll(strings.TrimSpace(opts.Prefix), "\\", "/")
+		pfx = strings.TrimPrefix(pfx, "/")
+		if pfx != "" {
+			pfx = path.Clean(pfx)
+			if pfx == ".." || strings.HasPrefix(pfx, "../") {
 				return false
+			}
+			if pfx != "." {
+				if !strings.HasSuffix(pfx, "/") {
+					pfx += "/"
+				}
+				if !strings.HasPrefix(d.Path, pfx) {
+					return false
+				}
 			}
 		}
 	}

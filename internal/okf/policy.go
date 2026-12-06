@@ -516,7 +516,18 @@ func CheckExternalLinks(b *Bundle, files []string) []Diagnostic {
 
 			var targetPath string
 			if strings.HasPrefix(decoded, "/") {
-				targetPath = filepath.Join(absRoot, filepath.FromSlash(strings.TrimPrefix(decoded, "/")))
+				cleaned, escaped := resolveLexical("", decoded, true)
+				if escaped {
+					diags = append(diags, Diagnostic{
+						Code:     CodePolicyExternalBrokenLink,
+						Severity: SeverityError,
+						Path:     label,
+						Line:     lnk.Line,
+						Message:  fmt.Sprintf("broken link -> %s", lnk.Target),
+					})
+					continue
+				}
+				targetPath = filepath.Join(absRoot, filepath.FromSlash(cleaned))
 			} else {
 				targetPath = filepath.Join(fileDir, filepath.FromSlash(decoded))
 			}
@@ -567,15 +578,24 @@ func CheckExternalLinks(b *Bundle, files []string) []Diagnostic {
 			if strings.HasSuffix(strings.ToLower(targetPath), ".md") {
 				targetScan, cached := extScanCache[targetPath]
 				if !cached {
-					if tRaw, err := os.ReadFile(targetPath); err == nil {
-						tfm, _ := frontmatter.Parse(tRaw)
-						bs, bl := 0, 1
-						if tfm.HasFrontmatter {
-							bs, bl = tfm.BodyStart, tfm.BodyStartLine
-						}
-						targetScan = mdscan.Scan(tRaw, bs, bl)
-						extScanCache[targetPath] = targetScan
+					tRaw, err := os.ReadFile(targetPath)
+					if err != nil {
+						diags = append(diags, Diagnostic{
+							Code:     CodePolicyExternalBrokenLink,
+							Severity: SeverityError,
+							Path:     label,
+							Line:     lnk.Line,
+							Message:  fmt.Sprintf("cannot read link target %s: %v", lnk.Target, err),
+						})
+						continue
 					}
+					tfm, _ := frontmatter.Parse(tRaw)
+					bs, bl := 0, 1
+					if tfm.HasFrontmatter {
+						bs, bl = tfm.BodyStart, tfm.BodyStartLine
+					}
+					targetScan = mdscan.Scan(tRaw, bs, bl)
+					extScanCache[targetPath] = targetScan
 				}
 				if !targetScan.HasFragment(decFrag) {
 					diags = append(diags, Diagnostic{

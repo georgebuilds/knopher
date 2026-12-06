@@ -738,3 +738,46 @@ func TestParseComprehensiveCoverageEdges(t *testing.T) {
 		})
 	}
 }
+
+func TestParseFoldedLeadingBlankAndSignedHexOctalStrings(t *testing.T) {
+	src := []byte("---\n" +
+		"lead_one: >\n" +
+		"\n" +
+		"  hello\n" +
+		"lead_two: >\n" +
+		"\n" +
+		"\n" +
+		"  hello\n" +
+		"norm_to_indented: >\n" +
+		"  para\n" +
+		"\n" +
+		"    indented\n" +
+		"signed_hex: 0x-1\n" +
+		"plus_hex: 0x+1\n" +
+		"signed_oct: 0o-5\n" +
+		"plus_oct: 0o+7\n" +
+		"---\n")
+
+	doc, err := Parse(src)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	r := doc.Root
+
+	if got := r.Get("lead_one").Value; got != "\nhello\n" {
+		t.Fatalf("lead_one = %q, want %q", got, "\nhello\n")
+	}
+	if got := r.Get("lead_two").Value; got != "\n\nhello\n" {
+		t.Fatalf("lead_two = %q, want %q", got, "\n\nhello\n")
+	}
+	if got := r.Get("norm_to_indented").Value; got != "para\n\n  indented\n" {
+		t.Fatalf("norm_to_indented = %q, want %q", got, "para\n\n  indented\n")
+	}
+
+	for _, key := range []string{"signed_hex", "plus_hex", "signed_oct", "plus_oct"} {
+		n := r.Get(key)
+		if n == nil || n.ScalarKind != ScalarString {
+			t.Fatalf("%s must stay ScalarString, got %#v", key, n)
+		}
+	}
+}

@@ -429,3 +429,91 @@ func TestScanComprehensiveEdgeCases(t *testing.T) {
 		t.Fatalf("expected ErrAmbiguousHeading on duplicate slug, got %v", err)
 	}
 }
+
+func TestScanSlashHeadingsWikilinksNestedBracketsAutolinksAndSlugCollisions(t *testing.T) {
+	src := []byte("# Intro\n\n" +
+		"## Examples\n\n" +
+		"## Examples-1\n\n" +
+		"## Examples\n\n" +
+		"## CI/CD\n\n" +
+		"## GET /orders\n\n" +
+		"# See <https://example.com/head>\n\n" +
+		"Wikilink [[ignored-wiki]] stays ignored, while [[badge]](https://example.com/badge) and [[ref-badge]][bref] resolve.\n" +
+		"Bracketed prose [see [orders](orders.md)] and [note: [ref-inner]] and [[1](a.md)] with arr[x[0]] and [2](b.md).\n" +
+		"Autolink <https://example.com/auto> and prose x <a and [not-html](z.md) > 0.\n" +
+		"<a title=\"1 > 2\" id=\"quoted-gt\"></a>\n\n" +
+		"| a | b |\n" +
+		"<!-- closes table -->\n" +
+		"| c | d |\n\n" +
+		"[bref]: badge-ref.md\n" +
+		"[ref-inner]: inner-ref.md\n")
+
+	res := Scan(src, 0, 1)
+
+	// 1. Unique slugs and section paths even when explicit Examples-1 precedes duplicate Examples.
+	wantHeadings := []struct {
+		text        string
+		slug        string
+		sectionPath string
+	}{
+		{"Intro", "intro", "intro"},
+		{"Examples", "examples", "intro/examples"},
+		{"Examples-1", "examples-1", "intro/examples-1"},
+		{"Examples", "examples-2", "intro/examples-2"},
+		{"CI/CD", "cicd", "intro/cicd"},
+		{"GET /orders", "get-orders", "intro/get-orders"},
+		{"See https://example.com/head", "see-httpsexamplecomhead", "see-httpsexamplecomhead"},
+	}
+	if len(res.Headings) != len(wantHeadings) {
+		t.Fatalf("got %d headings, want %d: %#v", len(res.Headings), len(wantHeadings), res.Headings)
+	}
+	for i, w := range wantHeadings {
+		h := res.Headings[i]
+		if h.Text != w.text || h.Slug != w.slug || h.SectionPath != w.sectionPath {
+			t.Errorf("heading[%d] = {%q slug=%q path=%q}, want {%q slug=%q path=%q}",
+				i, h.Text, h.Slug, h.SectionPath, w.text, w.slug, w.sectionPath)
+		}
+	}
+
+	// 2. Headings containing '/' resolve by exact heading text or slug.
+	if h, _, err := ResolveHeading(res.Headings, "CI/CD"); err != nil || h.Text != "CI/CD" {
+		t.Fatalf("ResolveHeading(CI/CD) = %+v, %v", h, err)
+	}
+	if h, _, err := ResolveHeading(res.Headings, "#GET /orders"); err != nil || h.Text != "GET /orders" {
+		t.Fatalf("ResolveHeading(#GET /orders) = %+v, %v", h, err)
+	}
+
+	// 3. Links extracted despite wikilinks, nested brackets, autolinks, and angle-bracket prose.
+	got := make(map[string]bool)
+	for _, l := range res.Links {
+		got[l.Target] = true
+	}
+	for _, want := range []string{
+		"https://example.com/badge",
+		"badge-ref.md",
+		"orders.md",
+		"inner-ref.md",
+		"a.md",
+		"b.md",
+		"https://example.com/auto",
+		"https://example.com/head",
+		"z.md",
+	} {
+		if !got[want] {
+			t.Errorf("missing expected link %q; got %#v", want, res.Links)
+		}
+	}
+	if got["ignored-wiki"] {
+		t.Errorf("wikilink [[ignored-wiki]] must stay ignored")
+	}
+
+	// 4. HTML anchor with '>' inside quoted attribute extracted cleanly.
+	if !res.HasFragment("quoted-gt") {
+		t.Errorf("missing manual anchor quoted-gt; got %#v", res.Anchors)
+	}
+
+	// 5. Block HTML comment splits adjacent tables into 2 separate tables.
+	if len(res.Tables) != 2 {
+		t.Errorf("expected 2 tables split by HTML comment, got %#v", res.Tables)
+	}
+}
