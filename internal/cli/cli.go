@@ -38,10 +38,11 @@ type Env struct {
 }
 
 type globalConfig struct {
-	prog string
-	root string
-	wd   string
-	asOf time.Time
+	prog  string
+	root  string
+	roots []string
+	wd    string
+	asOf  time.Time
 }
 
 type stringListFlag []string
@@ -81,10 +82,10 @@ func Run(args []string, env Env) int {
 	gfs.SetOutput(env.Err)
 	gfs.Usage = func() { printGlobalUsage(env.Err, prog) }
 
-	rootDir := ""
+	var rootFlags stringListFlag
 	asOfRaw := ""
 	showVersion := false
-	gfs.StringVar(&rootDir, "root", "", "Bundle root directory (default: $KNOPHER_ROOT, $OKF_ROOT, ancestor index.md, or '.')")
+	gfs.Var(&rootFlags, "root", "Bundle root directory; repeatable for 'search' (default: $KNOPHER_ROOT, $OKF_ROOT, ancestor index.md, or '.')")
 	gfs.StringVar(&asOfRaw, "as-of", "", "Reference UTC timestamp (RFC3339 or YYYY-MM-DD)")
 	gfs.BoolVar(&showVersion, "version", false, "Print version")
 
@@ -117,8 +118,26 @@ func Run(args []string, env Env) int {
 		return runHelp(env.Out, env.Err, prog, subArgs)
 	}
 
+	var nonBlankRoots []string
+	for _, r := range rootFlags {
+		if t := strings.TrimSpace(r); t != "" {
+			nonBlankRoots = append(nonBlankRoots, t)
+		}
+	}
+
+	// Single-root path (0 or 1 non-blank --root): run resolveBundleRoot unchanged.
 	// Resolve --root: --root > $KNOPHER_ROOT > $OKF_ROOT > walk up from Wd stopping at .git > "."
-	resolvedRoot := resolveBundleRoot(rootDir, env.Wd, env.Getenv)
+	resolvedRoot := ""
+	var multiRoots []string
+	if len(nonBlankRoots) <= 1 {
+		explicit := ""
+		if len(nonBlankRoots) == 1 {
+			explicit = nonBlankRoots[0]
+		}
+		resolvedRoot = resolveBundleRoot(explicit, env.Wd, env.Getenv)
+	} else {
+		multiRoots = nonBlankRoots
+	}
 
 	// Resolve --as-of: CLI flag > KNOPHER_AS_OF > LEAFCUTTER_AS_OF > env.Now().
 	if asOfRaw == "" {
@@ -140,10 +159,11 @@ func Run(args []string, env Env) int {
 	}
 
 	cfg := globalConfig{
-		prog: prog,
-		root: resolvedRoot,
-		wd:   env.Wd,
-		asOf: asOf,
+		prog:  prog,
+		root:  resolvedRoot,
+		roots: multiRoots,
+		wd:    env.Wd,
+		asOf:  asOf,
 	}
 
 	switch subcmd {
@@ -234,6 +254,14 @@ func hasOKFVersionFrontmatter(indexPath string) bool {
 	}
 	v := doc.Root.Get("okf_version")
 	return v != nil && !v.IsEmpty()
+}
+
+func requireSingleRoot(cfg globalConfig, cmd string, env Env) bool {
+	if len(cfg.roots) > 1 {
+		fmt.Fprintf(env.Err, "%s %s: multiple --root values are only supported by 'search'\n", cfg.prog, cmd)
+		return false
+	}
+	return true
 }
 
 func loadBundleWithOpts(cfg globalConfig, opts okf.LoadOptions, env Env) (*okf.Bundle, int) {
@@ -417,7 +445,7 @@ func stripBundleRootFromFSPath(rootDir, wd, rawRef string) (string, bool) {
 // --- help ---
 
 func printGlobalUsage(w io.Writer, prog string) {
-	fmt.Fprintf(w, `Usage: %s [--root DIR] [--as-of RFC3339] <command> [flags] [args]
+	fmt.Fprintf(w, `Usage: %s [--root DIR ...] [--as-of RFC3339] <command> [flags] [args]
 
 Read, search, traverse, and validate OKF v0.3 Markdown knowledge bundles.
 
@@ -435,7 +463,7 @@ Commands:
   version    Print version
 
 Global Flags:
-  --root DIR        Bundle root directory (default: $KNOPHER_ROOT, $OKF_ROOT, ancestor index.md, or ".")
+  --root DIR        Bundle root directory; repeatable for 'search' (default: $KNOPHER_ROOT, $OKF_ROOT, ancestor index.md, or ".")
   --as-of RFC3339   Reference timestamp for stale_after checks (default $KNOPHER_AS_OF or UTC now)
   --version         Print version
   -h, --help        Show help
@@ -451,7 +479,7 @@ func runHelp(out, errW io.Writer, prog string, args []string) int {
 	}
 	switch args[0] {
 	case "search":
-		fmt.Fprintf(out, `Usage: %s [--root DIR] search [flags] QUERY
+		fmt.Fprintf(out, `Usage: %s [--root DIR ...] search [flags] QUERY
 
 Flags:
   --limit N       Maximum results to return (default 8)
@@ -460,7 +488,7 @@ Flags:
   --tag TAG       Filter by tag (repeatable, case-insensitive)
   --status STATE  Filter by lifecycle status (draft, stable, deprecated)
   --current       Exclude deprecated, unknown-status, and stale concepts
-  --paths-only    Print matching bundle-relative paths only
+  --paths-only    Print matching paths only (root-joined when multiple --root values are given)
   --json          Emit JSON output to stdout
 `, prog)
 		return ExitOK

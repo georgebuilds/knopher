@@ -37,15 +37,15 @@ Installs both `knopher` and `knp` to `$GOBIN`. Zero third-party Go dependencies 
 
 Global flags are accepted before the subcommand:
 
-- `--root DIR`: Bundle root directory. Precedence: `--root` > `$KNOPHER_ROOT` > `$OKF_ROOT` > walk up from CWD (stopping at `.git`) for an `index.md` declaring `okf_version` > `.`.
+- `--root DIR`: Bundle root directory; repeatable for `search` (`knp --root DIR1 --root DIR2 search QUERY`). Precedence: `--root` > `$KNOPHER_ROOT` > `$OKF_ROOT` > walk up from CWD (stopping at `.git`) for an `index.md` declaring `okf_version` > `.`. `$KNOPHER_ROOT` and `$OKF_ROOT` remain single literal paths; all other subcommands require a single root.
 - `--as-of RFC3339`: Reference UTC timestamp (`RFC3339` or `YYYY-MM-DD`) for deterministic `stale_after` checks. Defaults to `$KNOPHER_AS_OF`, then `$LEAFCUTTER_AS_OF`, otherwise current UTC time.
 - `--version` / `version`: Print version.
 - `-h` / `--help` / `help [command]`: Print global or per-command help.
 
 ## Subcommands
 
-1. `search [--limit 8] [--prefix DIR/] [--type TYPE] [--tag TAG] [--status STATE] [--current] [--paths-only] [--json] QUERY`
-   Field-weighted BM25F search across `path` > `title` > `tags` > `description` > `body` with lifecycle demotion, metadata filtering, deterministic path tie-break, and match-centered snippets.
+1. `[--root DIR ...] search [--limit 8] [--prefix DIR/] [--type TYPE] [--tag TAG] [--status STATE] [--current] [--paths-only] [--json] QUERY`
+   Field-weighted BM25F search across `path` > `title` > `tags` > `description` > `body` with lifecycle demotion, metadata filtering, deterministic tie-breaking, and match-centered snippets. Repeating global `--root` searches multiple disjoint bundles in a single unified BM25F corpus (`--limit` and `total` are global; follow up with `knp --root <hit.root> show <hit.path>`).
 2. `list [--prefix DIR/] [--type TYPE] [--tag TAG] [--status STATE] [--active] [--deprecated] [--stale] [--fresh] [--unverified] [--group-by none|dir|type] [--paths-only] [--json]`
    Frontmatter-only catalog and TOC (skips body scanning for fast cold scans).
 3. `show [--outline] [--follow-superseded] [--json] REF[#HEADING]`
@@ -82,13 +82,13 @@ For security, all bundle reads stay sandboxed inside `--root` via `os.OpenRoot`,
 
 ## Output contract & exit codes
 
-- Paths are always slash-separated and relative to `--root`.
+- Paths are slash-separated and relative to their bundle root. JSON hits carry `root` (and the envelope carries deduplicated `roots`) whenever more than one `--root` is given, and multi-root `search --paths-only` prints root-joined filesystem paths (`./...` for the working directory).
 - `stdout` is strictly parseable (`--json` always emits valid JSON on `stdout`).
 - Human advisories (deprecated/stale/superseded notices, `read` truncation/skipped-deprecated notices) and CLI usage errors go to `stderr`.
 - Exit codes:
   - `0`: Success (including 0 matches in `search` and `list`).
   - `1`: Validation failure (`validate`), or missing/ambiguous target/heading or `superseded_by` cycle (`show`, `links`, `read`, `neighbors`).
-  - `2`: Invalid CLI flags, malformed `--as-of`, unreadable `--root`, or fatal bundle I/O error.
+  - `2`: Invalid CLI flags, malformed `--as-of`, unreadable/overlapping `--root`, or fatal bundle I/O error.
 
 ## Maintainer
 

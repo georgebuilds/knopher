@@ -10,6 +10,7 @@ import (
 
 // Document is the in-memory search projection of a concept.
 type Document struct {
+	Source       int // Optional opaque caller-assigned source index echoed to Hit.Source.
 	Path         string
 	Title        string
 	Type         string
@@ -36,6 +37,7 @@ type Options struct {
 
 // Hit is a single ranked search result.
 type Hit struct {
+	Source       int     `json:"-"`
 	Path         string  `json:"path"`
 	Title        string  `json:"title"`
 	Type         string  `json:"type"`
@@ -217,6 +219,7 @@ func Search(docs []Document, query string, opts Options) Response {
 		score = math.Round(score*10000) / 10000
 
 		hits = append(hits, Hit{
+			Source:       id.doc.Source,
 			Path:         id.doc.Path,
 			Title:        id.doc.Title,
 			Type:         id.doc.Type,
@@ -230,7 +233,8 @@ func Search(docs []Document, query string, opts Options) Response {
 	}
 
 	// Deterministic sort: highest score first, path ascending tie-break.
-	sort.Slice(hits, func(i, j int) bool {
+	// SliceStable preserves input order (e.g. CLI --root order) on exact (Score, Path) ties.
+	sort.SliceStable(hits, func(i, j int) bool {
 		if hits[i].Score != hits[j].Score {
 			return hits[i].Score > hits[j].Score
 		}

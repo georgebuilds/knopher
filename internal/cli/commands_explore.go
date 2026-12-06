@@ -72,6 +72,9 @@ func runList(cfg globalConfig, args []string, env Env) int {
 		}
 		return ExitUsage
 	}
+	if !requireSingleRoot(cfg, "list", env) {
+		return ExitUsage
+	}
 	if len(fs.Args()) > 0 {
 		fmt.Fprintf(env.Err, "usage: %s list [flags]\n", cfg.prog)
 		return ExitUsage
@@ -341,6 +344,9 @@ func runRead(cfg globalConfig, args []string, env Env) int {
 		}
 		return ExitUsage
 	}
+	if !requireSingleRoot(cfg, "read", env) {
+		return ExitUsage
+	}
 
 	if depth < 0 {
 		fmt.Fprintf(env.Err, "%s read: --depth must be >= 0\n", cfg.prog)
@@ -555,6 +561,9 @@ func runNeighbors(cfg globalConfig, args []string, env Env) int {
 		}
 		return ExitUsage
 	}
+	if !requireSingleRoot(cfg, "neighbors", env) {
+		return ExitUsage
+	}
 
 	if depth < 0 {
 		fmt.Fprintf(env.Err, "%s neighbors: --depth must be >= 0\n", cfg.prog)
@@ -703,6 +712,9 @@ func runGraph(cfg globalConfig, args []string, env Env) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitOK
 		}
+		return ExitUsage
+	}
+	if !requireSingleRoot(cfg, "graph", env) {
 		return ExitUsage
 	}
 	if len(fs.Args()) > 0 {
@@ -855,6 +867,9 @@ func runStats(cfg globalConfig, args []string, env Env) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitOK
 		}
+		return ExitUsage
+	}
+	if !requireSingleRoot(cfg, "stats", env) {
 		return ExitUsage
 	}
 	if len(fs.Args()) > 0 {
