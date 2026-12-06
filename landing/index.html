@@ -1,0 +1,1735 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>knopher (knp) — query, traverse, and validate OKF v0.3 markdown wikis</title>
+    <meta
+      name="description"
+      content="Zero-dependency, zero-CGO Go CLI for searching, reading, traversing, and validating Open Knowledge Format (OKF) v0.3 Markdown knowledge bundles directly from disk. No daemon, config file, or prebuilt index. By George Fernandez (georgebuilds)."
+    />
+    <meta name="author" content="George Fernandez" />
+    <meta
+      name="keywords"
+      content="knopher, knp, OKF, Open Knowledge Format, markdown wiki CLI, BM25F search, knowledge graph CLI, agent context pack, YAML frontmatter validator, Go CLI, zero-CGO, georgebuilds, George Fernandez"
+    />
+    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <meta name="theme-color" content="#0a0f24" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="canonical" href="https://georgebuilds.github.io/knopher/" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://georgebuilds.github.io/knopher/" />
+    <meta property="og:title" content="knopher (knp) — query, traverse, and validate OKF v0.3 markdown wikis" />
+    <meta
+      property="og:description"
+      content="Zero-dependency, zero-CGO Go CLI for OKF v0.3 Markdown knowledge bundles. BM25F search, bounded agent context packs, link graphs, and declarative validation — straight from disk."
+    />
+    <meta property="og:site_name" content="knopher · georgebuilds" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:locale:alternate" content="es_ES" />
+    <meta property="og:image" content="https://georgebuilds.github.io/knopher/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="knopher (knp) — zero-dependency Go CLI for OKF v0.3 Markdown knowledge bundles" />
+
+    <!-- Twitter / X -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="knopher (knp) — query, traverse, and validate OKF v0.3 markdown wikis" />
+    <meta
+      name="twitter:description"
+      content="Zero-dependency, zero-CGO Go CLI for OKF v0.3 Markdown knowledge bundles. BM25F search, bounded agent context packs, link graphs, and declarative validation."
+    />
+    <meta name="twitter:image" content="https://georgebuilds.github.io/knopher/og.png" />
+    <meta name="twitter:image:alt" content="knopher (knp) — zero-dependency Go CLI for OKF v0.3 Markdown knowledge bundles" />
+
+    <!-- rel=me back to the umbrella site (entity verification) -->
+    <link rel="me" href="https://georgebuilds.github.io/" />
+    <link rel="author" href="https://georgebuilds.github.io/" />
+
+    <!-- structured data: SoftwareApplication + creator linked to the main Person record -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "knopher",
+        "alternateName": "knp",
+        "url": "https://georgebuilds.github.io/knopher/",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "macOS, Linux, Windows",
+        "softwareVersion": "0.1.0",
+        "description": "Zero-dependency, zero-CGO Go CLI for searching, reading, traversing, and validating Open Knowledge Format (OKF) v0.3 Markdown knowledge bundles directly from disk.",
+        "license": "https://opensource.org/licenses/MIT",
+        "codeRepository": "https://github.com/georgebuilds/knopher",
+        "image": "https://georgebuilds.github.io/knopher/og.png",
+        "creator": {
+          "@type": "Person",
+          "name": "George Fernandez",
+          "url": "https://georgebuilds.github.io/",
+          "sameAs": [
+            "https://github.com/georgebuilds",
+            "https://www.linkedin.com/in/georgebuilds",
+            "https://bsky.app/profile/georgebuilds.com"
+          ]
+        },
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+      }
+    </script>
+
+    <!-- Favicons -->
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
+    <link rel="mask-icon" href="favicon.svg" color="#d4a24c" />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+
+      :root {
+        --sky-0: #050715;
+        --sky-1: #0a0f24;
+        --sky-2: #131a36;
+        --horizon: #1a1714;
+        --bone: #efe7d7;
+        --muted: #98907f;
+        --soft: #7e7769;
+        --accent: #d4a24c;
+        --accent-soft: rgba(212, 162, 76, 0.16);
+        --accent-line: rgba(212, 162, 76, 0.34);
+        --accent-strong: rgba(212, 162, 76, 0.56);
+        --green: #6fbf73;
+        --green-glow: rgba(111, 191, 115, 0.5);
+        --teal: #66b8ab;
+        --frame: rgba(239, 231, 215, 0.08);
+        --frame-strong: rgba(239, 231, 215, 0.18);
+        --panel-bg: rgba(5, 7, 21, 0.68);
+      }
+
+      html,
+      body {
+        width: 100%;
+        min-height: 100%;
+        font-family: 'JetBrains Mono', 'Fira Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+        background: var(--sky-0);
+        color: var(--bone);
+        -webkit-font-smoothing: antialiased;
+        text-rendering: optimizeLegibility;
+      }
+
+      body {
+        position: relative;
+        min-height: 100vh;
+        min-height: 100dvh;
+        overflow-x: hidden;
+        background:
+          radial-gradient(ellipse 130% 55% at 50% 108%, var(--horizon) 0%, transparent 55%),
+          radial-gradient(ellipse 70% 45% at 80% 18%, rgba(64, 80, 160, 0.18), transparent 60%),
+          radial-gradient(ellipse 60% 40% at 18% 28%, rgba(140, 100, 180, 0.12), transparent 60%),
+          radial-gradient(ellipse 140% 90% at 50% -20%, var(--sky-2) 0%, var(--sky-1) 38%, var(--sky-0) 100%);
+      }
+
+      /* subtle film grain */
+      body::before {
+        content: '';
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: 1;
+        background-image:
+          radial-gradient(circle at 50% 50%, rgba(255, 255, 255, 0.012) 1px, transparent 1.5px),
+          radial-gradient(circle at 25% 75%, rgba(255, 255, 255, 0.012) 1px, transparent 1.5px);
+        background-size: 3px 3px, 5px 5px;
+        background-position: 0 0, 1px 2px;
+        mix-blend-mode: screen;
+        opacity: 0.6;
+      }
+
+      .stars {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        z-index: 1;
+      }
+      @keyframes twinkle {
+        0%,
+        100% {
+          opacity: var(--o, 0.7);
+        }
+        50% {
+          opacity: calc(var(--o, 0.7) * 0.25);
+        }
+      }
+      .stars circle {
+        animation: twinkle var(--d, 4s) ease-in-out infinite;
+        animation-delay: var(--delay, 0s);
+      }
+
+      /* shooting stars */
+      .shoot {
+        position: fixed;
+        top: 16%;
+        left: -12%;
+        width: 140px;
+        height: 1px;
+        background: linear-gradient(90deg, transparent, rgba(239, 231, 215, 0.85), transparent);
+        transform: rotate(15deg);
+        opacity: 0;
+        z-index: 1;
+        pointer-events: none;
+        animation: shoot 11s ease-in 4s infinite;
+      }
+      .shoot.b {
+        top: 9%;
+        width: 100px;
+        animation-duration: 17s;
+        animation-delay: 13s;
+        transform: rotate(8deg);
+      }
+      @keyframes shoot {
+        0% {
+          transform: translate(0, 0) rotate(15deg);
+          opacity: 0;
+        }
+        4% {
+          opacity: 0.9;
+        }
+        12%,
+        100% {
+          transform: translate(60vw, 18vh) rotate(15deg);
+          opacity: 0;
+        }
+      }
+
+      /* ===== Stage & Header ===== */
+      .stage {
+        position: relative;
+        z-index: 3;
+        display: flex;
+        flex-direction: column;
+        min-height: 100vh;
+        min-height: 100dvh;
+        max-width: 1280px;
+        margin: 0 auto;
+        padding: clamp(16px, 2.8vh, 34px) clamp(16px, 3.6vw, 48px);
+        gap: clamp(14px, 2.2vh, 24px);
+      }
+
+      .top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px 16px;
+        flex-wrap: wrap;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 10px;
+        font-weight: 700;
+        font-size: clamp(19px, 2.4vh, 24px);
+        letter-spacing: -0.02em;
+        line-height: 1;
+      }
+      .brand .glyph {
+        color: var(--accent);
+        text-shadow: 0 0 10px rgba(212, 162, 76, 0.45);
+      }
+
+      /* "gb / knopher" prefix — gb expands smoothly to georgebuilds on hover/focus */
+      .gb-link {
+        display: inline-flex;
+        align-items: baseline;
+        text-decoration: none;
+        color: var(--muted);
+        transition: color 0.25s ease;
+        outline: none;
+      }
+      .gb-link:hover,
+      .gb-link:focus-visible {
+        color: var(--bone);
+      }
+      .gb-link:focus-visible {
+        text-decoration: underline;
+        text-decoration-color: var(--accent);
+        text-underline-offset: 4px;
+      }
+      .gb-abbr,
+      .gb-full {
+        display: inline-block;
+        overflow: hidden;
+        white-space: nowrap;
+        max-width: 0;
+        opacity: 0;
+        transition:
+          max-width 0.42s cubic-bezier(0.22, 0.9, 0.25, 1),
+          opacity 0.25s ease;
+      }
+      .gb-abbr {
+        max-width: 4ch;
+        opacity: 1;
+      }
+      .gb-link:hover .gb-abbr,
+      .gb-link:focus-visible .gb-abbr {
+        max-width: 0;
+        opacity: 0;
+      }
+      .gb-link:hover .gb-full,
+      .gb-link:focus-visible .gb-full {
+        max-width: 14ch;
+        opacity: 1;
+        transition-delay: 0.04s;
+      }
+      .brand-sep {
+        color: var(--soft);
+        margin: 0 0.15em;
+        user-select: none;
+      }
+      .brand-tag {
+        color: var(--soft);
+        font-size: 10px;
+        font-weight: 400;
+        letter-spacing: 0.2em;
+        text-transform: uppercase;
+        padding: 3px 8px;
+        border: 1px solid var(--frame);
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+
+      .links {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+      }
+      .link {
+        color: var(--muted);
+        text-decoration: none;
+        font-size: 12px;
+        padding: 6px 10px;
+        border-radius: 6px;
+        transition:
+          color 0.15s,
+          background 0.15s;
+        white-space: nowrap;
+      }
+      .link::before {
+        content: '> ';
+        color: var(--soft);
+      }
+      .link:hover,
+      .link:focus-visible {
+        color: var(--bone);
+        background: var(--frame);
+        outline: none;
+      }
+      .link:hover::before,
+      .link:focus-visible::before {
+        color: var(--accent);
+      }
+
+      .lang-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        margin-left: 6px;
+        padding: 4px 7px 3px;
+        border: 1px solid var(--frame);
+        border-radius: 4px;
+        font-size: 10.5px;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: var(--soft);
+      }
+      .lang-btn {
+        background: transparent;
+        border: 0;
+        padding: 1px 3px;
+        color: var(--muted);
+        font: inherit;
+        font-size: inherit;
+        letter-spacing: inherit;
+        text-transform: inherit;
+        cursor: pointer;
+        border-radius: 3px;
+        transition: color 0.12s;
+      }
+      .lang-btn:hover {
+        color: var(--bone);
+      }
+      .lang-btn:focus-visible {
+        outline: 1px solid var(--accent);
+        outline-offset: 1px;
+      }
+      .lang-btn[aria-pressed='true'] {
+        color: var(--accent);
+        text-shadow: 0 0 6px rgba(212, 162, 76, 0.45);
+        cursor: default;
+      }
+
+      /* ===== Two-Column Hero ===== */
+      .center {
+        flex: 1;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1.06fr);
+        gap: clamp(22px, 3.2vw, 48px);
+        align-items: center;
+        padding: clamp(8px, 2vh, 28px) 0;
+      }
+
+      .pitch {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: clamp(14px, 2vh, 22px);
+        min-width: 0;
+      }
+
+      .badge {
+        font-size: 10.5px;
+        color: var(--accent);
+        letter-spacing: 0.22em;
+        text-transform: uppercase;
+        padding: 5px 13px;
+        border: 1px solid var(--accent-line);
+        border-radius: 99px;
+        background: var(--accent-soft);
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        max-width: 100%;
+      }
+      .badge::before {
+        content: '';
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: var(--accent);
+        box-shadow: 0 0 8px var(--accent);
+        flex: 0 0 auto;
+      }
+
+      h1.headline {
+        font-size: clamp(25px, 3.8vw, 42px);
+        font-weight: 700;
+        line-height: 1.12;
+        letter-spacing: -0.025em;
+        color: var(--bone);
+        max-width: 22ch;
+      }
+      h1.headline em {
+        font-style: normal;
+        color: var(--accent);
+      }
+
+      .lede {
+        font-size: clamp(12.5px, 1.55vh, 14.5px);
+        color: var(--muted);
+        max-width: 58ch;
+        line-height: 1.65;
+      }
+      .lede strong {
+        color: var(--bone);
+        font-weight: 600;
+      }
+      .lede code {
+        font-family: inherit;
+        color: var(--bone);
+        background: rgba(239, 231, 215, 0.06);
+        border: 1px solid var(--frame);
+        padding: 1px 5px;
+        border-radius: 4px;
+        font-size: 0.92em;
+      }
+      .lede .pipe {
+        color: var(--soft);
+        margin: 0 6px;
+      }
+
+      /* ===== Install Terminal ===== */
+      .install-wrap {
+        width: 100%;
+        max-width: 590px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .terminal {
+        width: 100%;
+        background: var(--panel-bg);
+        border: 1px solid var(--frame-strong);
+        border-radius: 10px;
+        overflow: hidden;
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+        text-align: left;
+        box-shadow:
+          0 1px 0 rgba(255, 255, 255, 0.04) inset,
+          0 24px 60px -28px rgba(0, 0, 0, 0.8);
+      }
+
+      .terminal-bar {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 13px;
+        border-bottom: 1px solid var(--frame);
+        background: rgba(0, 0, 0, 0.3);
+        min-width: 0;
+      }
+      .terminal-bar .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: rgba(239, 231, 215, 0.16);
+        flex: 0 0 auto;
+      }
+      .terminal-bar .label {
+        margin-left: 8px;
+        font-size: 10px;
+        color: var(--soft);
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .tool-toggle {
+        margin-left: auto;
+        display: inline-flex;
+        border: 1px solid var(--frame);
+        border-radius: 5px;
+        overflow: hidden;
+        font-size: 10px;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        flex: 0 0 auto;
+      }
+      .tool-toggle button {
+        padding: 4px 10px;
+        background: transparent;
+        border: 0;
+        border-left: 1px solid var(--frame);
+        color: var(--muted);
+        font: inherit;
+        cursor: pointer;
+        transition:
+          color 0.12s,
+          background 0.12s;
+      }
+      .tool-toggle button:first-child {
+        border-left: 0;
+      }
+      .tool-toggle button[aria-selected='true'] {
+        background: var(--accent-soft);
+        color: var(--accent);
+      }
+      .tool-toggle button:hover:not([aria-selected='true']) {
+        color: var(--bone);
+        background: var(--frame);
+      }
+      .tool-toggle button:focus-visible {
+        outline: 1px solid var(--accent);
+        outline-offset: -1px;
+      }
+
+      .terminal-body {
+        padding: 13px 14px;
+        font-size: clamp(11.5px, 1.5vh, 13px);
+        line-height: 1.5;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+      .cmd-scroll {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow-x: auto;
+        white-space: nowrap;
+        scrollbar-width: thin;
+        scrollbar-color: var(--frame-strong) transparent;
+        padding-bottom: 2px;
+      }
+      .cmd-scroll::-webkit-scrollbar {
+        height: 4px;
+      }
+      .cmd-scroll::-webkit-scrollbar-thumb {
+        background: var(--frame-strong);
+        border-radius: 2px;
+      }
+      .prompt {
+        color: var(--accent);
+        flex: 0 0 auto;
+        user-select: none;
+      }
+      .cmd {
+        color: var(--bone);
+        font-family: inherit;
+      }
+      @keyframes cmd-swap {
+        0% {
+          opacity: 0.4;
+          transform: translateX(-3px);
+        }
+        100% {
+          opacity: 1;
+          transform: translateX(0);
+        }
+      }
+      .cmd.swapping {
+        animation: cmd-swap 180ms cubic-bezier(0.22, 0.9, 0.25, 1);
+      }
+
+      .copy {
+        margin-left: auto;
+        color: var(--muted);
+        border: 1px solid var(--frame-strong);
+        background: rgba(239, 231, 215, 0.03);
+        cursor: pointer;
+        font: inherit;
+        font-size: 10px;
+        padding: 5px 9px;
+        border-radius: 5px;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        flex: 0 0 auto;
+        transition:
+          color 0.12s,
+          background 0.12s,
+          border-color 0.12s;
+      }
+      .copy:hover {
+        color: var(--bone);
+        background: var(--frame);
+        border-color: rgba(239, 231, 215, 0.28);
+      }
+      .copy:focus-visible {
+        outline: 1px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .copy.copied {
+        color: var(--accent);
+        border-color: var(--accent-line);
+        background: var(--accent-soft);
+      }
+
+      .install-note {
+        font-size: 11px;
+        color: var(--soft);
+        line-height: 1.5;
+        padding: 0 2px;
+      }
+      .install-note code {
+        font-family: inherit;
+        color: var(--muted);
+      }
+      .install-note .dot-sep {
+        color: var(--accent);
+        margin: 0 5px;
+      }
+
+      /* ===== Capabilities Grid ===== */
+      .ticks {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px 18px;
+        font-size: 11.5px;
+        color: var(--bone);
+        width: 100%;
+        max-width: 590px;
+        list-style: none;
+      }
+      .tick {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        line-height: 1.48;
+      }
+      .tick::before {
+        content: '◦';
+        color: var(--accent);
+        font-size: 14px;
+        line-height: 1.25;
+        flex: 0 0 auto;
+      }
+      .tick span {
+        color: var(--muted);
+      }
+      .tick strong {
+        color: var(--bone);
+        font-weight: 600;
+      }
+      .tick code {
+        font-family: inherit;
+        color: var(--bone);
+        font-size: 0.95em;
+        white-space: nowrap;
+      }
+
+      /* ===== Right Column: Interactive CLI + OKF v0.3 Specimen ===== */
+      .specimen-wrap {
+        min-width: 0;
+        width: 100%;
+      }
+
+      .specimen {
+        position: relative;
+        background: var(--panel-bg);
+        border: 1px solid var(--frame-strong);
+        border-radius: 10px;
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+        overflow: hidden;
+        box-shadow:
+          inset 0 1px 0 rgba(255, 255, 255, 0.04),
+          0 26px 64px -28px rgba(0, 0, 0, 0.85);
+        display: flex;
+        flex-direction: column;
+      }
+
+      /* subtle georgebuilds corner brackets */
+      .bracket {
+        position: absolute;
+        width: 12px;
+        height: 12px;
+        pointer-events: none;
+        z-index: 4;
+      }
+      .bracket.tl {
+        top: 0;
+        left: 0;
+        border-top: 2px solid var(--accent-strong);
+        border-left: 2px solid var(--accent-strong);
+        border-top-left-radius: 10px;
+      }
+      .bracket.tr {
+        top: 0;
+        right: 0;
+        border-top: 2px solid var(--accent-strong);
+        border-right: 2px solid var(--accent-strong);
+        border-top-right-radius: 10px;
+      }
+      .bracket.bl {
+        bottom: 0;
+        left: 0;
+        border-bottom: 2px solid var(--accent-strong);
+        border-left: 2px solid var(--accent-strong);
+        border-bottom-left-radius: 10px;
+      }
+      .bracket.br {
+        bottom: 0;
+        right: 0;
+        border-bottom: 2px solid var(--accent-strong);
+        border-right: 2px solid var(--accent-strong);
+        border-bottom-right-radius: 10px;
+      }
+
+      .specimen-meta {
+        margin-left: auto;
+        font-size: 9.5px;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: #a9dca8;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 2px 8px;
+        border-radius: 4px;
+        border: 1px solid rgba(111, 191, 115, 0.25);
+        background: rgba(111, 191, 115, 0.08);
+        white-space: nowrap;
+      }
+      .specimen-meta .ok-dot {
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: var(--green);
+        box-shadow: 0 0 6px var(--green-glow);
+      }
+
+      .spec-tabs {
+        display: flex;
+        align-items: stretch;
+        gap: 2px;
+        padding: 6px 10px 0;
+        border-bottom: 1px solid var(--frame);
+        background: rgba(0, 0, 0, 0.2);
+        overflow-x: auto;
+        scrollbar-width: none;
+      }
+      .spec-tabs::-webkit-scrollbar {
+        display: none;
+      }
+
+      .spec-tab {
+        appearance: none;
+        background: transparent;
+        border: 1px solid transparent;
+        border-bottom: 0;
+        border-radius: 6px 6px 0 0;
+        padding: 7px 11px 8px;
+        font: inherit;
+        font-size: 11px;
+        color: var(--muted);
+        cursor: pointer;
+        white-space: nowrap;
+        position: relative;
+        transition:
+          color 0.14s,
+          background 0.14s,
+          border-color 0.14s;
+      }
+      .spec-tab:hover {
+        color: var(--bone);
+        background: rgba(239, 231, 215, 0.04);
+      }
+      .spec-tab:focus-visible {
+        outline: 1px solid var(--accent);
+        outline-offset: -2px;
+      }
+      .spec-tab[aria-selected='true'] {
+        color: var(--accent);
+        background: rgba(5, 7, 21, 0.85);
+        border-color: var(--frame-strong);
+      }
+      .spec-tab[aria-selected='true']::after {
+        content: '';
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: -1px;
+        height: 2px;
+        background: rgba(5, 7, 21, 0.95);
+      }
+
+      .spec-panel {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+      }
+      .spec-panel[hidden] {
+        display: none;
+      }
+
+      .spec-cmdbar {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--frame);
+        background: rgba(5, 7, 21, 0.52);
+        font-size: 12px;
+        min-width: 0;
+      }
+      .spec-cmdbar .cmd-scroll {
+        padding-bottom: 0;
+      }
+      .spec-cmdbar .file-tag {
+        color: var(--teal);
+        flex: 0 0 auto;
+        font-size: 11px;
+      }
+
+      .spec-out {
+        margin: 0;
+        padding: 14px 16px;
+        font-family: inherit;
+        font-size: 11.5px;
+        line-height: 1.58;
+        color: var(--bone);
+        overflow-x: auto;
+        min-height: 336px;
+        max-height: 410px;
+        overflow-y: auto;
+        scrollbar-width: thin;
+        scrollbar-color: var(--frame-strong) transparent;
+      }
+      .spec-out::-webkit-scrollbar {
+        width: 5px;
+        height: 5px;
+      }
+      .spec-out::-webkit-scrollbar-thumb {
+        background: var(--frame-strong);
+        border-radius: 3px;
+      }
+
+      /* syntax & terminal output tokens */
+      .t-acc {
+        color: var(--accent);
+      }
+      .t-dim {
+        color: var(--soft);
+      }
+      .t-mut {
+        color: var(--muted);
+      }
+      .t-ok {
+        color: var(--green);
+      }
+      .t-teal {
+        color: var(--teal);
+      }
+      .t-hi {
+        color: var(--bone);
+        font-weight: 700;
+      }
+
+      .spec-foot {
+        padding: 9px 14px;
+        border-top: 1px solid var(--frame);
+        background: rgba(0, 0, 0, 0.24);
+        font-size: 11px;
+        color: var(--muted);
+        line-height: 1.45;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .spec-foot code {
+        font-family: inherit;
+        color: var(--bone);
+      }
+      .exit-pill {
+        flex: 0 0 auto;
+        font-size: 9.5px;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: var(--green);
+        border: 1px solid rgba(111, 191, 115, 0.26);
+        background: rgba(111, 191, 115, 0.07);
+        padding: 2px 7px;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+
+      /* ===== Footer ===== */
+      .footnote {
+        display: flex;
+        gap: 8px 14px;
+        align-items: center;
+        flex-wrap: wrap;
+        font-size: 11px;
+        color: var(--soft);
+        letter-spacing: 0.03em;
+        padding-top: clamp(10px, 1.5vh, 16px);
+        border-top: 1px solid var(--frame);
+      }
+      .footnote code {
+        font-family: inherit;
+        color: var(--muted);
+        background: rgba(5, 7, 21, 0.6);
+        border: 1px solid var(--frame);
+        padding: 1px 6px;
+        border-radius: 3px;
+        font-size: 10.5px;
+      }
+      .footnote .sep {
+        color: rgba(239, 231, 215, 0.18);
+      }
+      .footnote a {
+        color: var(--muted);
+        text-decoration: none;
+        border-bottom: 1px dotted var(--soft);
+        transition: color 0.15s;
+      }
+      .footnote a:hover,
+      .footnote a:focus-visible {
+        color: var(--bone);
+        outline: none;
+      }
+
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+      }
+
+      /* ===== Responsive ===== */
+      @media (max-width: 980px) {
+        .center {
+          grid-template-columns: 1fr;
+          gap: 24px;
+          align-items: start;
+        }
+        .install-wrap,
+        .ticks {
+          max-width: 100%;
+        }
+        h1.headline {
+          max-width: 26ch;
+        }
+        .spec-out {
+          min-height: 280px;
+        }
+      }
+
+      @media (max-width: 560px) {
+        .stage {
+          padding: 14px 14px 20px;
+          gap: 16px;
+        }
+        .top {
+          gap: 10px;
+        }
+        .brand {
+          font-size: 18px;
+          gap: 7px;
+        }
+        .brand-tag {
+          display: none;
+        }
+        .links {
+          width: 100%;
+          justify-content: space-between;
+          gap: 2px;
+        }
+        .link {
+          padding: 5px 6px;
+          font-size: 11px;
+        }
+        .lang-toggle {
+          margin-left: auto;
+          font-size: 10px;
+        }
+        .badge {
+          font-size: 9.5px;
+          letter-spacing: 0.14em;
+          padding: 4px 10px;
+        }
+        h1.headline {
+          font-size: 24px;
+        }
+        .ticks {
+          grid-template-columns: 1fr;
+          gap: 9px;
+        }
+        .terminal-bar .label {
+          display: none;
+        }
+        .terminal-body {
+          padding: 11px 11px;
+          font-size: 11.5px;
+        }
+        .spec-out {
+          padding: 12px;
+          font-size: 10.5px;
+          min-height: 250px;
+          max-height: 360px;
+        }
+        .spec-foot {
+          flex-direction: column;
+          align-items: flex-start;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .stars circle,
+        .shoot,
+        .cmd.swapping {
+          animation: none !important;
+        }
+        .gb-abbr,
+        .gb-full,
+        .link,
+        .copy,
+        .spec-tab {
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <svg class="stars" aria-hidden="true"></svg>
+    <span class="shoot" aria-hidden="true"></span>
+    <span class="shoot b" aria-hidden="true"></span>
+
+    <div class="stage">
+      <header class="top">
+        <div class="brand">
+          <a class="gb-link" href="https://georgebuilds.github.io/" aria-label="georgebuilds — home">
+            <span class="gb-abbr">gb</span><span class="gb-full">georgebuilds</span>
+          </a>
+          <span class="brand-sep" aria-hidden="true">/</span>
+          <span>knopher<span class="glyph">.</span></span>
+          <span class="brand-tag">v0.1.0 · okf v0.3 · mit</span>
+        </div>
+
+        <nav class="links" aria-label="primary">
+          <a class="link" href="https://github.com/georgebuilds/knopher" target="_blank" rel="noopener" data-i18n="nav.source">source</a>
+          <a class="link" href="https://github.com/georgebuilds/knopher/releases" target="_blank" rel="noopener" data-i18n="nav.releases">releases</a>
+          <a class="link" href="https://github.com/georgebuilds/knopher/blob/main/README.md" target="_blank" rel="noopener" data-i18n="nav.readme">readme</a>
+          <div class="lang-toggle" role="group" aria-label="language">
+            <span aria-hidden="true">[</span>
+            <button type="button" class="lang-btn" data-lang="en" aria-pressed="true">en</button>
+            <span aria-hidden="true">·</span>
+            <button type="button" class="lang-btn" data-lang="es" aria-pressed="false">es</button>
+            <span aria-hidden="true">]</span>
+          </div>
+        </nav>
+      </header>
+
+      <main class="center">
+        <section class="pitch" aria-labelledby="hero-title">
+          <span class="badge" data-i18n="badge">zero dependencies · cgo_enabled=0 · okf v0.3</span>
+
+          <h1 class="headline" id="hero-title" data-i18n-html="headline">
+            query your markdown wiki, <em>straight from disk.</em>
+          </h1>
+
+          <p class="lede" data-i18n-html="lede">
+            <strong>knopher</strong> (<code>knp</code>) is a zero-dependency, zero-CGO Go CLI for searching, reading, traversing, and validating
+            Open Knowledge Format (<strong>OKF v0.3</strong>) Markdown knowledge bundles.
+            <br /><em>point it at any wiki vault or git repo<span class="pipe">·</span>no daemon, no config file, no prebuilt index.</em>
+          </p>
+
+          <div class="install-wrap">
+            <div class="terminal" role="region" aria-label="install knopher">
+              <div class="terminal-bar">
+                <span class="dot" aria-hidden="true"></span>
+                <span class="dot" aria-hidden="true"></span>
+                <span class="dot" aria-hidden="true"></span>
+                <span class="label" data-i18n="install.label">~ install knopher &amp; knp</span>
+                <div class="tool-toggle" role="tablist" aria-label="install method">
+                  <button
+                    type="button"
+                    role="tab"
+                    id="install-tab-brew"
+                    aria-selected="true"
+                    aria-controls="install-cmd"
+                    data-install="brew"
+                  >
+                    homebrew
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="install-tab-go"
+                    aria-selected="false"
+                    aria-controls="install-cmd"
+                    tabindex="-1"
+                    data-install="go"
+                  >
+                    go / source
+                  </button>
+                </div>
+              </div>
+              <div class="terminal-body">
+                <span class="prompt" aria-hidden="true">$</span>
+                <div class="cmd-scroll">
+                  <code class="cmd" id="install-cmd">brew install georgebuilds/tap/knopher</code>
+                </div>
+                <button class="copy" id="install-copy" type="button" data-copy-target="install-cmd" data-i18n="btn.copy">
+                  copy
+                </button>
+              </div>
+            </div>
+            <p class="install-note" id="install-note" data-i18n-html="install.note.brew">
+              builds with <code>CGO_ENABLED=0</code><span class="dot-sep">·</span>installs both <code>knopher</code> and the <code>knp</code> symlink
+            </p>
+          </div>
+
+          <ul class="ticks" role="list">
+            <li class="tick" data-i18n-html="cap.search">
+              <div><strong>BM25F <code>search</code></strong> <span>— ranked across path, title, tags, description &amp; body</span></div>
+            </li>
+            <li class="tick" data-i18n-html="cap.read">
+              <div><strong>bounded <code>read</code> packs</strong> <span>— root concept + linked neighbors within <code>--max-chars</code></span></div>
+            </li>
+            <li class="tick" data-i18n-html="cap.graph">
+              <div><strong>forgiving <code>REF</code> + graph</strong> <span>— <code>show</code>, <code>links</code>, <code>neighbors</code> &amp; <code>graph</code> (mermaid/dot/json)</span></div>
+            </li>
+            <li class="tick" data-i18n-html="cap.validate">
+              <div><strong>declarative <code>validate</code></strong> <span>— portable <code>okf/*</code> &amp; <code>x-knopher</code> <code>policy/*</code> rules</span></div>
+            </li>
+            <li class="tick" data-i18n-html="cap.contract">
+              <div><strong>pipeline-safe I/O</strong> <span>— clean <code>--json</code> stdout, stderr advisories &amp; <code>0</code>/<code>1</code>/<code>2</code> exits</span></div>
+            </li>
+            <li class="tick" data-i18n-html="cap.root">
+              <div><strong>auto root discovery</strong> <span>— <code>--root</code>, <code>$KNOPHER_ROOT</code>, <code>$OKF_ROOT</code>, or ancestor <code>index.md</code></span></div>
+            </li>
+          </ul>
+        </section>
+
+        <aside class="specimen-wrap" aria-label="interactive knp cli specimen">
+          <div class="specimen">
+            <span class="bracket tl" aria-hidden="true"></span>
+            <span class="bracket tr" aria-hidden="true"></span>
+            <span class="bracket bl" aria-hidden="true"></span>
+            <span class="bracket br" aria-hidden="true"></span>
+
+            <div class="terminal-bar">
+              <span class="dot" aria-hidden="true"></span>
+              <span class="dot" aria-hidden="true"></span>
+              <span class="dot" aria-hidden="true"></span>
+              <span class="label">commerce-wiki/ · okf v0.3</span>
+              <span class="specimen-meta">
+                <span class="ok-dot" aria-hidden="true"></span>
+                <span data-i18n="spec.status">4 concepts · 0 errors</span>
+              </span>
+            </div>
+
+            <div class="spec-tabs" role="tablist" aria-label="knp examples">
+              <button type="button" class="spec-tab" role="tab" id="tab-search" aria-selected="true" aria-controls="panel-search">
+                knp search
+              </button>
+              <button type="button" class="spec-tab" role="tab" id="tab-outline" aria-selected="false" aria-controls="panel-outline" tabindex="-1">
+                show --outline
+              </button>
+              <button type="button" class="spec-tab" role="tab" id="tab-read" aria-selected="false" aria-controls="panel-read" tabindex="-1">
+                knp read
+              </button>
+              <button type="button" class="spec-tab" role="tab" id="tab-validate" aria-selected="false" aria-controls="panel-validate" tabindex="-1">
+                knp validate
+              </button>
+              <button type="button" class="spec-tab" role="tab" id="tab-index" aria-selected="false" aria-controls="panel-index" tabindex="-1">
+                index.md
+              </button>
+            </div>
+
+            <!-- Panel 1: knp search -->
+            <div class="spec-panel" role="tabpanel" id="panel-search" aria-labelledby="tab-search">
+              <div class="spec-cmdbar">
+                <span class="prompt" aria-hidden="true">$</span>
+                <div class="cmd-scroll">
+                  <code class="cmd" id="cmd-search">knp search "refund reconciliation"</code>
+                </div>
+                <button class="copy" type="button" data-copy-target="cmd-search" data-i18n="btn.copy">copy</button>
+              </div>
+              <pre class="spec-out"><code><span class="t-acc">1.</span> <span class="t-hi">flows/refunds.md</span>  <span class="t-dim">(2.7503)</span>
+   Refund Flow  <span class="t-teal">[workflow | stable | human-reviewed]</span>
+   <span class="t-mut">Refund Flow Refunds issue a compensating ledger row rather</span>
+   <span class="t-mut">than mutating original charges. Reconciliation Sum of</span>
+   <span class="t-mut">`refund_cents` must never exceed captured `payments.amount_cents`.</span>
+
+<span class="t-acc">2.</span> <span class="t-hi">flows/idempotency.md</span>  <span class="t-dim">(0.5695)</span>
+   Idempotency Keys  <span class="t-teal">[guide | stable | unverified]</span>
+   <span class="t-mut">...- [Payments Table](../tables/payments.md) - [Refund Flow](refunds.md)</span>
+
+<span class="t-acc">3.</span> <span class="t-hi">tables/orders.md</span>  <span class="t-dim">(0.3455)</span>
+   Orders Table  <span class="t-teal">[schema | stable | human-reviewed]</span>
+   <span class="t-mut">...Related - [Payments Table](payments.md) - [Refund Flow](../flows/refunds.md)</span></code></pre>
+              <div class="spec-foot">
+                <span data-i18n-html="spec.foot.search">Field-weighted BM25F (<code>path</code> &gt; <code>title</code> &gt; <code>tags</code> &gt; <code>description</code> &gt; <code>body</code>) with trust badges.</span>
+                <span class="exit-pill">exit 0</span>
+              </div>
+            </div>
+
+            <!-- Panel 2: knp show --outline -->
+            <div class="spec-panel" role="tabpanel" id="panel-outline" aria-labelledby="tab-outline" hidden>
+              <div class="spec-cmdbar">
+                <span class="prompt" aria-hidden="true">$</span>
+                <div class="cmd-scroll">
+                  <code class="cmd" id="cmd-outline">knp show --outline orders</code>
+                </div>
+                <button class="copy" type="button" data-copy-target="cmd-outline" data-i18n="btn.copy">copy</button>
+              </div>
+              <pre class="spec-out"><code><span class="t-dim">Path:</span>        <span class="t-hi">tables/orders.md</span>
+<span class="t-dim">Kind:</span>        concept
+<span class="t-dim">Title:</span>       Orders Table
+<span class="t-dim">Type:</span>        <span class="t-teal">schema</span>
+<span class="t-dim">Status:</span>      <span class="t-ok">stable</span>
+<span class="t-dim">Trust:</span>       human-reviewed
+<span class="t-dim">Tags:</span>        orders, billing, postgres
+<span class="t-dim">Description:</span> Canonical order ledger, state transitions, and settlement guarantees.
+<span class="t-dim">Links:</span>       2 outbound, 2 inbound
+
+<span class="t-acc">Outline:</span>
+# Orders Table  <span class="t-teal">[#orders-table]</span> <span class="t-dim">(L15-L26, 12 lines)</span>
+  ## State Transitions  <span class="t-teal">[#state-transitions / #orders-table/state-transitions]</span> <span class="t-dim">(L19-L22, 4 lines)</span>
+  ## Related  <span class="t-teal">[#related / #orders-table/related]</span> <span class="t-dim">(L23-L26, 4 lines)</span></code></pre>
+              <div class="spec-foot">
+                <span data-i18n-html="spec.foot.outline">Resolves bare stem <code>orders</code> to <code>tables/orders.md</code>; jump to sections with <code>orders#state-transitions</code>.</span>
+                <span class="exit-pill">exit 0</span>
+              </div>
+            </div>
+
+            <!-- Panel 3: knp read -->
+            <div class="spec-panel" role="tabpanel" id="panel-read" aria-labelledby="tab-read" hidden>
+              <div class="spec-cmdbar">
+                <span class="prompt" aria-hidden="true">$</span>
+                <div class="cmd-scroll">
+                  <code class="cmd" id="cmd-read">knp read --max-chars 2000 refunds</code>
+                </div>
+                <button class="copy" type="button" data-copy-target="cmd-read" data-i18n="btn.copy">copy</button>
+              </div>
+              <pre class="spec-out"><code><span class="t-acc">=== flows/refunds.md  [workflow]  Refund Flow ===</span>
+
+<span class="t-hi"># Refund Flow</span>
+Refunds issue a compensating ledger row rather than mutating original charges.
+
+<span class="t-hi">## Reconciliation</span>
+Sum of `refund_cents` must never exceed captured `payments.amount_cents`.
+
+<span class="t-dim">Linked concepts (run 'knp show &lt;path&gt;' or 'knp read --full flows/refunds.md'):</span>
+
+- <span class="t-teal">flows/idempotency.md</span>  [guide]  Idempotency Keys
+  <span class="t-mut">Replay protection for charge and refund requests over unreliable networks.</span>
+- <span class="t-teal">tables/orders.md</span>  [schema]  Orders Table
+  <span class="t-mut">Canonical order ledger, state transitions, and settlement guarantees.</span>
+- <span class="t-teal">tables/payments.md</span>  [schema]  Payments Table
+  <span class="t-mut">Captured gateway charges, settlement timestamps, and ledger invariants.</span></code></pre>
+              <div class="spec-foot">
+                <span data-i18n-html="spec.foot.read">One-shot agent context pack: full root note + linked neighbor descriptions inside a char budget.</span>
+                <span class="exit-pill">exit 0</span>
+              </div>
+            </div>
+
+            <!-- Panel 4: knp validate -->
+            <div class="spec-panel" role="tabpanel" id="panel-validate" aria-labelledby="tab-validate" hidden>
+              <div class="spec-cmdbar">
+                <span class="prompt" aria-hidden="true">$</span>
+                <div class="cmd-scroll">
+                  <code class="cmd" id="cmd-validate">knp validate --strict &amp;&amp; knp validate --strict --json</code>
+                </div>
+                <button class="copy" type="button" data-copy-target="cmd-validate" data-i18n="btn.copy">copy</button>
+              </div>
+              <pre class="spec-out"><code><span class="t-ok">Validated 4 concept(s): 0 error(s), 0 warning(s).</span>
+
+<span class="t-dim">{</span>
+  <span class="t-teal">"ok"</span>: <span class="t-ok">true</span>,
+  <span class="t-teal">"okf_version"</span>: <span class="t-acc">"0.3"</span>,
+  <span class="t-teal">"concepts"</span>: <span class="t-hi">4</span>,
+  <span class="t-teal">"errors"</span>: <span class="t-hi">0</span>,
+  <span class="t-teal">"warnings"</span>: <span class="t-hi">0</span>,
+  <span class="t-teal">"diagnostics"</span>: []
+<span class="t-dim">}</span>
+
+<span class="t-dim"># Add --check-stale for expired stale_after checks,</span>
+<span class="t-dim"># or --check-links-from AGENTS.md for external repo links.</span></code></pre>
+              <div class="spec-foot">
+                <span data-i18n-html="spec.foot.validate">Checks OKF v0.3 conformance (<code>okf/*</code>) plus <code>x-knopher</code> house policies (<code>policy/*</code>).</span>
+                <span class="exit-pill">exit 0</span>
+              </div>
+            </div>
+
+            <!-- Panel 5: index.md -->
+            <div class="spec-panel" role="tabpanel" id="panel-index" aria-labelledby="tab-index" hidden>
+              <div class="spec-cmdbar">
+                <span class="file-tag" aria-hidden="true">◈</span>
+                <div class="cmd-scroll">
+                  <code class="cmd" id="cmd-index">commerce-wiki/index.md</code>
+                </div>
+                <button class="copy" type="button" data-copy-target="src-index" data-i18n="btn.copy">copy</button>
+              </div>
+              <pre class="spec-out"><code id="src-index"><span class="t-dim">---</span>
+<span class="t-teal">okf_version</span>: <span class="t-acc">"0.3"</span>
+<span class="t-teal">title</span>: Commerce Architecture Wiki
+<span class="t-teal">description</span>: Core tables, payment flows, and operational invariants.
+<span class="t-teal">x-knopher</span>:
+  <span class="t-teal">require_version</span>: <span class="t-acc">"0.3"</span>
+  <span class="t-teal">require_fields</span>: [title, description, tags, generated.at]
+  <span class="t-teal">require_headings</span>: [<span class="t-acc">"## Related"</span>]
+  <span class="t-teal">check_orphans</span>: <span class="t-ok">true</span>
+  <span class="t-teal">check_index_coverage</span>: <span class="t-ok">true</span>
+  <span class="t-teal">fail_on_unresolved</span>: <span class="t-ok">true</span>
+<span class="t-dim">---</span>
+
+<span class="t-hi"># Commerce Architecture Wiki</span>
+
+- [Orders Table](tables/orders.md) — Canonical order lifecycle
+- [Payments Table](tables/payments.md) — Captured charges &amp; ledger
+- [Refund Flow](flows/refunds.md) — Refund reconciliation
+- [Idempotency Keys](flows/idempotency.md) — Safe webhook retries</code></pre>
+              <div class="spec-foot">
+                <span data-i18n-html="spec.foot.index">Bundle-root <code>index.md</code> pins <code>okf_version</code> and optional <code>x-knopher</code> defaults (bypass with <code>--no-policy</code>).</span>
+                <span class="exit-pill">okf 0.3</span>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </main>
+
+      <footer class="footnote">
+        <span data-i18n-html="foot.stack">go 1.27+ · zero deps · <code>CGO_ENABLED=0</code> · <code>os.OpenRoot</code></span>
+        <span class="sep" aria-hidden="true">·</span>
+        <span data-i18n-html="foot.exits">exit <code>0</code> ok · <code>1</code> fail · <code>2</code> usage/io</span>
+        <span class="sep" aria-hidden="true">·</span>
+        <span><a href="https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md" target="_blank" rel="noopener">okf v0.3 spec</a></span>
+        <span class="sep" aria-hidden="true">·</span>
+        <span><a href="llms.txt">llms.txt</a></span>
+        <span class="sep" aria-hidden="true">·</span>
+        <span><a href="https://github.com/georgebuilds/knopher/blob/main/LICENSE" target="_blank" rel="noopener">mit</a></span>
+        <span class="sep" aria-hidden="true">·</span>
+        <span><a href="https://georgebuilds.github.io/">georgebuilds</a></span>
+      </footer>
+    </div>
+
+    <div class="sr-only" id="live-status" aria-live="polite" aria-atomic="true"></div>
+
+    <script>
+      // ===== i18n =====
+      window.i18n = (() => {
+        const STORE = 'lang';
+        const listeners = new Set();
+
+        const dict = {
+          en: {
+            'meta.title': 'knopher (knp) — query, traverse, and validate OKF v0.3 markdown wikis',
+            'meta.desc':
+              'Zero-dependency, zero-CGO Go CLI for searching, reading, traversing, and validating Open Knowledge Format (OKF) v0.3 Markdown knowledge bundles directly from disk.',
+            'nav.source': 'source',
+            'nav.releases': 'releases',
+            'nav.readme': 'readme',
+            badge: 'zero dependencies · cgo_enabled=0 · okf v0.3',
+            headline: 'query your markdown wiki, <em>straight from disk.</em>',
+            lede:
+              '<strong>knopher</strong> (<code>knp</code>) is a zero-dependency, zero-CGO Go CLI for searching, reading, traversing, and validating Open Knowledge Format (<strong>OKF v0.3</strong>) Markdown knowledge bundles.<br /><em>point it at any wiki vault or git repo<span class="pipe">·</span>no daemon, no config file, no prebuilt index.</em>',
+            'install.label': '~ install knopher & knp',
+            'install.note.brew':
+              'builds with <code>CGO_ENABLED=0</code><span class="dot-sep">·</span>installs both <code>knopher</code> and the <code>knp</code> symlink',
+            'install.note.go':
+              'requires Go 1.27.4+<span class="dot-sep">·</span>installs <code>knopher</code> and <code>knp</code> to <code>$GOBIN</code>',
+            'btn.copy': 'copy',
+            'btn.copied': 'copied',
+            'cap.search':
+              '<div><strong>BM25F <code>search</code></strong> <span>— ranked across path, title, tags, description &amp; body</span></div>',
+            'cap.read':
+              '<div><strong>bounded <code>read</code> packs</strong> <span>— root concept + linked neighbors within <code>--max-chars</code></span></div>',
+            'cap.graph':
+              '<div><strong>forgiving <code>REF</code> + graph</strong> <span>— <code>show</code>, <code>links</code>, <code>neighbors</code> &amp; <code>graph</code> (mermaid/dot/json)</span></div>',
+            'cap.validate':
+              '<div><strong>declarative <code>validate</code></strong> <span>— portable <code>okf/*</code> &amp; <code>x-knopher</code> <code>policy/*</code> rules</span></div>',
+            'cap.contract':
+              '<div><strong>pipeline-safe I/O</strong> <span>— clean <code>--json</code> stdout, stderr advisories &amp; <code>0</code>/<code>1</code>/<code>2</code> exits</span></div>',
+            'cap.root':
+              '<div><strong>auto root discovery</strong> <span>— <code>--root</code>, <code>$KNOPHER_ROOT</code>, <code>$OKF_ROOT</code>, or ancestor <code>index.md</code></span></div>',
+            'spec.status': '4 concepts · 0 errors',
+            'spec.foot.search':
+              'Field-weighted BM25F (<code>path</code> &gt; <code>title</code> &gt; <code>tags</code> &gt; <code>description</code> &gt; <code>body</code>) with trust badges.',
+            'spec.foot.outline':
+              'Resolves bare stem <code>orders</code> to <code>tables/orders.md</code>; jump to sections with <code>orders#state-transitions</code>.',
+            'spec.foot.read':
+              'One-shot agent context pack: full root note + linked neighbor descriptions inside a char budget.',
+            'spec.foot.validate':
+              'Checks OKF v0.3 conformance (<code>okf/*</code>) plus <code>x-knopher</code> house policies (<code>policy/*</code>).',
+            'spec.foot.index':
+              'Bundle-root <code>index.md</code> pins <code>okf_version</code> and optional <code>x-knopher</code> defaults (bypass with <code>--no-policy</code>).',
+            'foot.stack':
+              'go 1.27+ · zero deps · <code>CGO_ENABLED=0</code> · <code>os.OpenRoot</code>',
+            'foot.exits': 'exit <code>0</code> ok · <code>1</code> fail · <code>2</code> usage/io',
+          },
+          es: {
+            'meta.title': 'knopher (knp) — busca, recorre y valida wikis markdown OKF v0.3',
+            'meta.desc':
+              'CLI en Go sin dependencias ni CGO para buscar, leer, recorrer y validar repositorios de conocimiento Markdown en formato OKF v0.3 directo del disco.',
+            'nav.source': 'código',
+            'nav.releases': 'versiones',
+            'nav.readme': 'léeme',
+            badge: 'cero dependencias · cgo_enabled=0 · okf v0.3',
+            headline: 'consulta tu wiki en markdown, <em>directo del disco.</em>',
+            lede:
+              '<strong>knopher</strong> (<code>knp</code>) es una CLI en Go sin dependencias ni CGO para buscar, leer, recorrer y validar paquetes de conocimiento Markdown en <strong>OKF v0.3</strong>.<br /><em>apúntala a cualquier bóveda o repositorio git<span class="pipe">·</span>sin demonio, sin archivo de configuración ni índice previo.</em>',
+            'install.label': '~ instalar knopher y knp',
+            'install.note.brew':
+              'compila con <code>CGO_ENABLED=0</code><span class="dot-sep">·</span>instala <code>knopher</code> y el enlace simbólico <code>knp</code>',
+            'install.note.go':
+              'requiere Go 1.27.4+<span class="dot-sep">·</span>instala <code>knopher</code> y <code>knp</code> en <code>$GOBIN</code>',
+            'btn.copy': 'copiar',
+            'btn.copied': 'copiado',
+            'cap.search':
+              '<div><strong><code>search</code> BM25F</strong> <span>— pondera ruta, título, etiquetas, descripción y cuerpo</span></div>',
+            'cap.read':
+              '<div><strong>paquetes <code>read</code> acotados</strong> <span>— concepto raíz + vecinos enlazados dentro de <code>--max-chars</code></span></div>',
+            'cap.graph':
+              '<div><strong><code>REF</code> flexible + grafo</strong> <span>— <code>show</code>, <code>links</code>, <code>neighbors</code> y <code>graph</code> (mermaid/dot/json)</span></div>',
+            'cap.validate':
+              '<div><strong><code>validate</code> declarativo</strong> <span>— reglas portables <code>okf/*</code> y políticas <code>x-knopher</code> <code>policy/*</code></span></div>',
+            'cap.contract':
+              '<div><strong>E/S lista para pipelines</strong> <span>— <code>--json</code> limpio en stdout, avisos en stderr y salidas <code>0</code>/<code>1</code>/<code>2</code></span></div>',
+            'cap.root':
+              '<div><strong>detección automática de raíz</strong> <span>— <code>--root</code>, <code>$KNOPHER_ROOT</code>, <code>$OKF_ROOT</code> o <code>index.md</code> superior</span></div>',
+            'spec.status': '4 conceptos · 0 errores',
+            'spec.foot.search':
+              'BM25F ponderado por campo (<code>path</code> &gt; <code>title</code> &gt; <code>tags</code> &gt; <code>description</code> &gt; <code>body</code>) con nivel de confianza.',
+            'spec.foot.outline':
+              'Resuelve el nombre corto <code>orders</code> a <code>tables/orders.md</code>; salta a secciones con <code>orders#state-transitions</code>.',
+            'spec.foot.read':
+              'Paquete de contexto para agentes: nota raíz completa + resúmenes de vecinos enlazados bajo presupuesto de caracteres.',
+            'spec.foot.validate':
+              'Verifica conformidad OKF v0.3 (<code>okf/*</code>) más políticas editoriales <code>x-knopher</code> (<code>policy/*</code>).',
+            'spec.foot.index':
+              'El <code>index.md</code> raíz declara <code>okf_version</code> y reglas <code>x-knopher</code> opcionales (omite con <code>--no-policy</code>).',
+            'foot.stack':
+              'go 1.27+ · cero deps · <code>CGO_ENABLED=0</code> · <code>os.OpenRoot</code>',
+            'foot.exits': 'salida <code>0</code> ok · <code>1</code> fallo · <code>2</code> uso/E-S',
+          },
+        };
+
+        const detect = () => {
+          try {
+            const saved = localStorage.getItem(STORE);
+            if (saved === 'en' || saved === 'es') return saved;
+          } catch (_) {}
+          const nav = (navigator.language || navigator.userLanguage || 'en').toLowerCase();
+          return nav.startsWith('es') ? 'es' : 'en';
+        };
+
+        let locale = detect();
+
+        const t = (key) => {
+          const table = dict[locale] || dict.en;
+          return table[key] != null ? table[key] : dict.en[key] != null ? dict.en[key] : key;
+        };
+
+        const apply = () => {
+          document.documentElement.lang = locale;
+          document.title = t('meta.title');
+          const descEl = document.querySelector('meta[name="description"]');
+          if (descEl) descEl.setAttribute('content', t('meta.desc'));
+          document.querySelectorAll('[data-i18n]').forEach((el) => {
+            if (!el.classList.contains('copied')) {
+              el.textContent = t(el.dataset.i18n);
+            }
+          });
+          document.querySelectorAll('[data-i18n-html]').forEach((el) => {
+            el.innerHTML = t(el.dataset.i18nHtml);
+          });
+          document.querySelectorAll('.lang-btn').forEach((btn) => {
+            btn.setAttribute('aria-pressed', btn.dataset.lang === locale ? 'true' : 'false');
+          });
+          listeners.forEach((fn) => {
+            try {
+              fn(locale);
+            } catch (_) {}
+          });
+        };
+
+        const set = (next) => {
+          if (next !== 'en' && next !== 'es') return;
+          if (next === locale) return;
+          locale = next;
+          try {
+            localStorage.setItem(STORE, locale);
+          } catch (_) {}
+          apply();
+        };
+
+        const init = () => {
+          apply();
+          document.querySelectorAll('.lang-btn').forEach((btn) => {
+            btn.addEventListener('click', () => set(btn.dataset.lang));
+          });
+        };
+
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', init, { once: true });
+        } else {
+          init();
+        }
+
+        return {
+          t,
+          set,
+          get locale() {
+            return locale;
+          },
+          onChange: (fn) => {
+            listeners.add(fn);
+            return () => listeners.delete(fn);
+          },
+        };
+      })();
+    </script>
+
+    <script>
+      // ===== STARS =====
+      (() => {
+        const sky = document.querySelector('.stars');
+        if (!sky) return;
+        const SVGNS = 'http://www.w3.org/2000/svg';
+        const N = 115;
+        // Generate round star coordinates in viewport pixels so circles never stretch
+        const render = () => {
+          const w = Math.max(window.innerWidth || 1440, 320);
+          const h = Math.max(window.innerHeight || 900, 480);
+          sky.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+          sky.textContent = '';
+          let seed = 4219;
+          const rand = () => {
+            seed = (seed * 1664525 + 1013904223) >>> 0;
+            return seed / 4294967296;
+          };
+          for (let i = 0; i < N; i++) {
+            const c = document.createElementNS(SVGNS, 'circle');
+            const x = rand() * w;
+            const y = Math.pow(rand(), 1.45) * h * 0.88;
+            const big = rand() < 0.08;
+            const r = big ? 1.15 + rand() * 0.65 : 0.45 + rand() * 0.65;
+            const o = (0.2 + rand() * 0.52).toFixed(2);
+            c.setAttribute('cx', x.toFixed(1));
+            c.setAttribute('cy', y.toFixed(1));
+            c.setAttribute('r', r.toFixed(2));
+            c.setAttribute('fill', big ? '#ffeed0' : '#efe7d7');
+            c.setAttribute('opacity', o);
+            c.style.setProperty('--o', o);
+            c.style.setProperty('--d', (3 + rand() * 5).toFixed(2) + 's');
+            c.style.setProperty('--delay', (rand() * -8).toFixed(2) + 's');
+            sky.appendChild(c);
+          }
+        };
+        render();
+        let resizeTimer = null;
+        window.addEventListener('resize', () => {
+          clearTimeout(resizeTimer);
+          resizeTimer = setTimeout(render, 120);
+        });
+      })();
+
+      // ===== INSTALL METHOD TOGGLE =====
+      (() => {
+        const COMMANDS = {
+          brew: 'brew install georgebuilds/tap/knopher',
+          go: 'CGO_ENABLED=0 go install github.com/georgebuilds/knopher/cmd/...@latest',
+        };
+        const tabs = Array.from(document.querySelectorAll('[data-install]'));
+        const cmdEl = document.getElementById('install-cmd');
+        const noteEl = document.getElementById('install-note');
+        if (!tabs.length || !cmdEl || !noteEl) return;
+
+        let active = 'brew';
+
+        function selectInstall(mode, focusTab) {
+          if (!COMMANDS[mode]) return;
+          active = mode;
+          tabs.forEach((btn) => {
+            const on = btn.dataset.install === mode;
+            btn.setAttribute('aria-selected', on ? 'true' : 'false');
+            btn.tabIndex = on ? 0 : -1;
+            if (on && focusTab) btn.focus();
+          });
+          cmdEl.classList.remove('swapping');
+          void cmdEl.offsetWidth;
+          cmdEl.textContent = COMMANDS[mode];
+          cmdEl.classList.add('swapping');
+          noteEl.dataset.i18nHtml = 'install.note.' + mode;
+          noteEl.innerHTML = window.i18n.t('install.note.' + mode);
+        }
+
+        tabs.forEach((btn, idx) => {
+          btn.addEventListener('click', () => selectInstall(btn.dataset.install, false));
+          btn.addEventListener('keydown', (e) => {
+            if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+              e.preventDefault();
+              const next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+              selectInstall(next.dataset.install, true);
+            }
+          });
+        });
+
+        window.i18n.onChange(() => {
+          noteEl.innerHTML = window.i18n.t('install.note.' + active);
+        });
+      })();
+
+      // ===== SPECIMEN TABS =====
+      (() => {
+        const tabs = Array.from(document.querySelectorAll('.spec-tab[role="tab"]'));
+        if (!tabs.length) return;
+
+        function activate(target, focusTab) {
+          tabs.forEach((tab) => {
+            const on = tab === target;
+            tab.setAttribute('aria-selected', on ? 'true' : 'false');
+            tab.tabIndex = on ? 0 : -1;
+            const panel = document.getElementById(tab.getAttribute('aria-controls'));
+            if (panel) panel.hidden = !on;
+            if (on && focusTab) tab.focus();
+          });
+        }
+
+        tabs.forEach((tab, idx) => {
+          tab.addEventListener('click', () => activate(tab, false));
+          tab.addEventListener('keydown', (e) => {
+            let nextIdx = null;
+            if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+            else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+            else if (e.key === 'Home') nextIdx = 0;
+            else if (e.key === 'End') nextIdx = tabs.length - 1;
+            if (nextIdx !== null) {
+              e.preventDefault();
+              activate(tabs[nextIdx], true);
+            }
+          });
+        });
+      })();
+
+      // ===== COPY BUTTONS =====
+      (() => {
+        const live = document.getElementById('live-status');
+        document.querySelectorAll('[data-copy-target]').forEach((btn) => {
+          let timer = null;
+          btn.addEventListener('click', async () => {
+            const target = document.getElementById(btn.dataset.copyTarget);
+            if (!target) return;
+            const text = target.textContent.trim();
+            let ok = false;
+            try {
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text);
+                ok = true;
+              }
+            } catch (_) {}
+            if (!ok) {
+              try {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.setAttribute('readonly', '');
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.select();
+                ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+              } catch (_) {}
+            }
+            if (ok) {
+              const copiedText = window.i18n.t('btn.copied');
+              btn.textContent = copiedText;
+              btn.classList.add('copied');
+              if (live) live.textContent = copiedText + ': ' + text.slice(0, 60);
+              clearTimeout(timer);
+              timer = setTimeout(() => {
+                btn.classList.remove('copied');
+                btn.textContent = window.i18n.t('btn.copy');
+              }, 1400);
+            } else {
+              // Selection fallback when clipboard API is unavailable
+              const range = document.createRange();
+              range.selectNodeContents(target);
+              const sel = window.getSelection();
+              if (sel) {
+                sel.removeAllRanges();
+                sel.addRange(range);
+              }
+            }
+          });
+        });
+      })();
+    </script>
+  </body>
+</html>
