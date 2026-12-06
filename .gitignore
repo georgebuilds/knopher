@@ -3,6 +3,10 @@
 /knp
 /bin/
 /.notes/
+/coverage.txt
 *.test
 *.out
 .DS_Store
+
+# Local workspace config
+orca.yaml
