@@ -23,3 +23,15 @@ CGO_ENABLED=0 go build ./cmd/knopher ./cmd/knp
 - Keep `stdout` strictly parseable for pipelines (`--json` must always emit valid JSON on `stdout`) and write human advisories and usage errors to `stderr`.
 - When adding or changing flags, commands, or output shapes, update `internal/cli` help text, [README.md](README.md), and [AGENTS.md](AGENTS.md) in the same change.
 - Keep local planning material in `.notes/` (untracked).
+
+## Git worktrees
+
+Use the worktree lifecycle scripts from the repository root when spinning up or tearing down a `git worktree`:
+
+```sh
+./scripts/tree-bootstrap.sh
+./scripts/tree-teardown.sh
+```
+
+- `scripts/tree-bootstrap.sh` verifies the Go toolchain against `go.mod`, ensures the shared Go build cache (`GOCACHE`) is ready across sibling worktrees, and hydrates optional `landing/` Node dependencies if a lockfile is present.
+- `scripts/tree-teardown.sh` removes worktree-local build and test artifacts (`knopher`, `knp`, `bin/`, `coverage.txt`, `*.test`, `*.out`, and any local `node_modules/`) while preserving `.notes/` and shared caches for sibling worktrees.
