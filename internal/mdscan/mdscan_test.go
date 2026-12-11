@@ -517,3 +517,13 @@ func TestScanSlashHeadingsWikilinksNestedBracketsAutolinksAndSlugCollisions(t *t
 		t.Errorf("expected 2 tables split by HTML comment, got %#v", res.Tables)
 	}
 }
+
+func TestReferenceDefinitionWithEmptyDestination(t *testing.T) {
+	for _, definition := range []string{"[here]: <>", "[here]:\n  <> \"title\""} {
+		source := "[Here][here]\n\n" + definition + "\n\n[here]: missing.md\n"
+		links := Scan([]byte(source), 0, 1).Links
+		if len(links) != 1 || links[0].Target != "" || links[0].Text != "Here" || links[0].Line != 1 {
+			t.Errorf("definition %q should resolve to the empty destination, got %+v", definition, links)
+		}
+	}
+}
