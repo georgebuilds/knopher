@@ -1011,3 +1011,16 @@ usage_window:
 		t.Errorf("expected 2 policy/external-broken-link diagnostics on EXT.md, got %d: %#v", extBrokenLinks, b.Diagnostics)
 	}
 }
+
+func TestEmptyMarkdownDestinationResolvesToCurrentDocument(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "index.md", "---\nokf_version: \"0.3\"\n---\n[Here]() and [also here](<>).\n")
+	writeFile(t, dir, "note.md", "---\ntype: Reference\n---\n[Same note]() and [this note][here].\n\n[here]: <>\n\n[here]: missing.md\n")
+	bundle, err := Load(dir, LoadOptions{Policy: Policy{FailOnUnresolved: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bundle.Diagnostics) != 0 || len(bundle.DocEdges) != 0 {
+		t.Fatalf("empty destinations should resolve without diagnostics or edges, got %+v and %+v", bundle.Diagnostics, bundle.DocEdges)
+	}
+}

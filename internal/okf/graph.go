@@ -74,7 +74,7 @@ func resolveLexical(fromDir, rawPath string, fromRoot bool) (string, bool) {
 // case-sensitive inventory per OKF §6 and §12.1.
 func (b *Bundle) resolveTarget(fromPath, raw string, isPathField bool) targetResolution {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" && isPathField {
 		return targetResolution{}
 	}
 
@@ -87,7 +87,7 @@ func (b *Bundle) resolveTarget(fromPath, raw string, isPathField bool) targetRes
 		s = s[:q]
 	}
 
-	// In-document fragment link `#section`.
+	// A Markdown destination with an empty path refers to the current document.
 	if s == "" {
 		return targetResolution{
 			exists:     true,

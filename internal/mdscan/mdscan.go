@@ -1065,7 +1065,7 @@ func parseRefDestLine(rest string) (string, bool) {
 			afterIdx = sp
 		}
 	}
-	if raw == "" {
+	if raw == "" && rest[0] != '<' {
 		return "", false
 	}
 	tail := strings.TrimSpace(rest[afterIdx:])
