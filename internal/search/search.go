@@ -177,7 +177,11 @@ func Search(docs []Document, query string, opts Options) Response {
 		idf[t] = math.Log(1.0 + (nf-dft+0.5)/(dft+0.5))
 	}
 
-	var hits []Hit
+	type rankedDoc struct {
+		doc   *Document
+		score float64
+	}
+	var ranked []rankedDoc
 	for i := range indexed {
 		id := &indexed[i]
 		if !matchesFilters(&id.doc, opts) {
@@ -218,35 +222,36 @@ func Search(docs []Document, query string, opts Options) Response {
 
 		score = math.Round(score*10000) / 10000
 
-		hits = append(hits, Hit{
-			Source:       id.doc.Source,
-			Path:         id.doc.Path,
-			Title:        id.doc.Title,
-			Type:         id.doc.Type,
-			Status:       id.doc.Status,
-			Stale:        id.doc.Stale,
-			TrustTier:    id.doc.TrustTier,
-			SupersededBy: id.doc.SupersededBy,
-			Score:        score,
-			Snippet:      extractSnippet(id.doc.Body, id.doc.Description, qSet, opts.MaxSnippetLen),
-		})
+		ranked = append(ranked, rankedDoc{doc: &id.doc, score: score})
 	}
 
-	// Deterministic sort: highest score first, path ascending tie-break.
-	// SliceStable preserves input order (e.g. CLI --root order) on exact (Score, Path) ties.
-	sort.SliceStable(hits, func(i, j int) bool {
-		if hits[i].Score != hits[j].Score {
-			return hits[i].Score > hits[j].Score
+	// Stable sorting preserves input order (e.g. CLI --root order) on exact ties.
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
 		}
-		return hits[i].Path < hits[j].Path
+		return ranked[i].doc.Path < ranked[j].doc.Path
 	})
 
-	total := len(hits)
-	if len(hits) > opts.Limit {
-		hits = hits[:opts.Limit]
+	total := len(ranked)
+	if len(ranked) > opts.Limit {
+		ranked = ranked[:opts.Limit]
 	}
-	if hits == nil {
-		hits = []Hit{}
+	hits := make([]Hit, 0, len(ranked))
+	for _, candidate := range ranked {
+		doc := candidate.doc
+		hits = append(hits, Hit{
+			Source:       doc.Source,
+			Path:         doc.Path,
+			Title:        doc.Title,
+			Type:         doc.Type,
+			Status:       doc.Status,
+			Stale:        doc.Stale,
+			TrustTier:    doc.TrustTier,
+			SupersededBy: doc.SupersededBy,
+			Score:        candidate.score,
+			Snippet:      extractSnippet(doc.Body, doc.Description, qSet, opts.MaxSnippetLen),
+		})
 	}
 	return Response{Total: total, Hits: hits}
 }
@@ -411,7 +416,7 @@ func bestMatchWindow(text string, qSet map[string]bool, maxLen int) (string, boo
 	}
 
 	end := start + maxLen
-	if end > len(text) {
+	if end >= len(text) {
 		end = len(text)
 	} else {
 		for end > start && !isRuneStart(text[end]) {

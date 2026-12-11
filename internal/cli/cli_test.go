@@ -1599,3 +1599,21 @@ Some detailed operational text about billing, orders, latency, and freshness met
 		}
 	}
 }
+
+func TestSearchExactFitSnippetJSON(t *testing.T) {
+	root := t.TempDir()
+	body := "needle " + strings.Repeat("x", 193)
+	writeFixture(t, root, "note.md", "---\ntype: Reference\n---\n"+body+"\n")
+
+	code, out, errOut := runCLI([]string{"knopher", "--root", root, "search", "needle", "--json"}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("search: exit %d, stderr %q", code, errOut)
+	}
+	var result searchJSONEnvelope
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Total != 1 || len(result.Results) != 1 || result.Results[0].Snippet != body {
+		t.Fatalf("expected the full exact-fit snippet, got %+v", result)
+	}
+}

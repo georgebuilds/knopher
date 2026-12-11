@@ -429,3 +429,21 @@ func TestMultiRootUnifiedCorpusStableTieBreakAndFilters(t *testing.T) {
 		t.Fatalf("expected Hit.Source omitted from JSON, got %s", raw)
 	}
 }
+
+func BenchmarkLimitedSnippetGeneration(b *testing.B) {
+	docs := make([]Document, 300)
+	for i := range docs {
+		docs[i] = Document{
+			Path:        fmt.Sprintf("note-%03d.md", i),
+			Body:        strings.Repeat("background detail ", 100) + "needle",
+			StatusKnown: true,
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		r := Search(docs, "needle", Options{Limit: 1})
+		if r.Total != len(docs) || len(r.Hits) != 1 || !strings.Contains(r.Hits[0].Snippet, "needle") {
+			b.Fatal(r.Total, r.Hits)
+		}
+	}
+}
