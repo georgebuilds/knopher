@@ -32,7 +32,7 @@
     <meta property="og:image" content="https://georgebuilds.github.io/knopher/og.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="knopher (knp) — zero-dependency Go CLI for OKF v0.3 Markdown knowledge bundles" />
+    <meta property="og:image:alt" content="georgebuilds / knopher. A terminal searches an OKF Markdown wiki and validates its links." />
 
     <!-- Twitter / X -->
     <meta name="twitter:card" content="summary_large_image" />
@@ -42,7 +42,7 @@
       content="Zero-dependency, zero-CGO Go CLI for OKF v0.3 Markdown knowledge bundles. BM25F search, bounded agent context packs, link graphs, and declarative validation."
     />
     <meta name="twitter:image" content="https://georgebuilds.github.io/knopher/og.png" />
-    <meta name="twitter:image:alt" content="knopher (knp) — zero-dependency Go CLI for OKF v0.3 Markdown knowledge bundles" />
+    <meta name="twitter:image:alt" content="georgebuilds / knopher. A terminal searches an OKF Markdown wiki and validates its links." />
 
     <!-- rel=me back to the umbrella site (entity verification) -->
     <link rel="me" href="https://georgebuilds.github.io/" />
@@ -80,7 +80,7 @@
     <!-- Favicons -->
     <link rel="icon" type="image/svg+xml" href="favicon.svg" />
     <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
-    <link rel="mask-icon" href="favicon.svg" color="#d4a24c" />
+    <link rel="mask-icon" href="pinned-tab.svg" color="#d4a24c" />
 
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -257,16 +257,14 @@
         text-decoration: none;
         color: var(--muted);
         transition: color 0.25s ease;
-        outline: none;
       }
       .gb-link:hover,
       .gb-link:focus-visible {
         color: var(--bone);
       }
       .gb-link:focus-visible {
-        text-decoration: underline;
-        text-decoration-color: var(--accent);
-        text-underline-offset: 4px;
+        outline: 2px solid var(--accent);
+        outline-offset: 4px;
       }
       .gb-abbr,
       .gb-full {
@@ -294,9 +292,16 @@
         opacity: 1;
         transition-delay: 0.04s;
       }
+      @media (hover: none), (pointer: coarse) {
+        .gb-abbr { display: none; }
+        .gb-full { max-width: none; opacity: 1; transition: none; }
+      }
+      .brand-product {
+        color: var(--bone);
+      }
       .brand-sep {
         color: var(--soft);
-        margin: 0 0.15em;
+        margin: 0 0.55em;
         user-select: none;
       }
       .brand-tag {
@@ -930,7 +935,15 @@
         font-size: 11px;
         color: var(--soft);
         letter-spacing: 0.03em;
-        padding-top: clamp(10px, 1.5vh, 16px);
+        padding: 14px 18px;
+        background-color: #0a0f24;
+        background-image:
+          radial-gradient(circle at 4% 18%, #efe7d740 1px, transparent 1.5px),
+          radial-gradient(circle at 20% 85%, #efe7d72e 1px, transparent 1.5px),
+          radial-gradient(circle at 38% 12%, #efe7d737 1px, transparent 1.5px),
+          radial-gradient(circle at 58% 78%, #efe7d730 1px, transparent 1.5px),
+          radial-gradient(circle at 77% 16%, #efe7d740 1px, transparent 1.5px),
+          radial-gradient(circle at 96% 83%, #efe7d737 1px, transparent 1.5px);
         border-top: 1px solid var(--frame);
       }
       .footnote code {
@@ -951,10 +964,21 @@
         border-bottom: 1px dotted var(--soft);
         transition: color 0.15s;
       }
+      .footnote .studio-credit {
+        color: var(--bone);
+        font-weight: 700;
+        white-space: nowrap;
+      }
+      .studio-credit .glyph { color: var(--accent); }
       .footnote a:hover,
       .footnote a:focus-visible {
         color: var(--bone);
         outline: none;
+      }
+
+      .footnote a:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 3px;
       }
 
       .sr-only {
@@ -1075,6 +1099,7 @@
         .cmd.swapping {
           animation: none !important;
         }
+        .gb-link,
         .gb-abbr,
         .gb-full,
         .link,
@@ -1093,11 +1118,11 @@
     <div class="stage">
       <header class="top">
         <div class="brand">
-          <a class="gb-link" href="https://georgebuilds.github.io/" aria-label="georgebuilds — home">
+          <a class="gb-link" href="https://georgebuilds.github.io/" aria-label="georgebuilds / knopher. — studio home">
             <span class="gb-abbr">gb</span><span class="gb-full">georgebuilds</span>
+            <span class="brand-sep" aria-hidden="true">/</span>
+            <span class="brand-product">knopher<span class="glyph">.</span></span>
           </a>
-          <span class="brand-sep" aria-hidden="true">/</span>
-          <span>knopher<span class="glyph">.</span></span>
           <span class="brand-tag">v0.2.1 · okf v0.3 · mit</span>
         </div>
 
@@ -1462,7 +1487,7 @@ knp --root ./wiki validate --strict</code></pre>
       </main>
 
       <footer class="footnote">
-        <span data-i18n-html="foot.stack">go 1.27+ · zero deps · <code>CGO_ENABLED=0</code> · <code>os.OpenRoot</code></span>
+        <span data-i18n-html="foot.stack">go 1.27.4+ · zero deps · <code>CGO_ENABLED=0</code> · <code>os.OpenRoot</code></span>
         <span class="sep" aria-hidden="true">·</span>
         <span data-i18n-html="foot.exits">exit <code>0</code> ok · <code>1</code> fail · <code>2</code> usage/io</span>
         <span class="sep" aria-hidden="true">·</span>
@@ -1472,7 +1497,7 @@ knp --root ./wiki validate --strict</code></pre>
         <span class="sep" aria-hidden="true">·</span>
         <span><a href="https://github.com/georgebuilds/knopher/blob/main/LICENSE" target="_blank" rel="noopener">mit</a></span>
         <span class="sep" aria-hidden="true">·</span>
-        <span><a href="https://georgebuilds.github.io/">georgebuilds</a></span>
+        <span><a class="studio-credit" href="https://georgebuilds.github.io/">georgebuilds / knopher<span class="glyph">.</span></a></span>
       </footer>
     </div>
 
@@ -1499,6 +1524,7 @@ knp --root ./wiki validate --strict</code></pre>
             'meta.title': 'knopher (knp) — query, traverse, and validate OKF v0.3 markdown wikis',
             'meta.desc':
               'Zero-dependency, zero-CGO Go CLI for searching, reading, traversing, and validating Open Knowledge Format (OKF) v0.3 Markdown knowledge bundles directly from disk.',
+            'nav.studio': 'georgebuilds / knopher. — studio home',
             'nav.source': 'source',
             'nav.releases': 'releases',
             'nav.readme': 'readme',
@@ -1537,10 +1563,11 @@ knp --root ./wiki validate --strict</code></pre>
             'spec.foot.index':
               'Bundle-root <code>index.md</code> pins <code>okf_version</code> and optional <code>x-knopher</code> defaults (bypass with <code>--no-policy</code>).',
             'foot.stack':
-              'go 1.27+ · zero deps · <code>CGO_ENABLED=0</code> · <code>os.OpenRoot</code>',
+              'go 1.27.4+ · zero deps · <code>CGO_ENABLED=0</code> · <code>os.OpenRoot</code>',
             'foot.exits': 'exit <code>0</code> ok · <code>1</code> fail · <code>2</code> usage/io',
           },
           es: {
+            'nav.studio': 'georgebuilds / knopher. — inicio del estudio',
             "wiki.title": "Encuentra un enlace roto en la wiki",
             "wiki.intro": "Usa un directorio vacío y un intérprete POSIX. La guía de campo tiene un índice y dos notas.",
             "wiki.archive": "En Linux x86-64, instala la versión publicada en este directorio. Si knp ya está en tu PATH, comprueba su versión y continúa con la wiki.",
@@ -1592,7 +1619,7 @@ knp --root ./wiki validate --strict</code></pre>
             'spec.foot.index':
               'El <code>index.md</code> raíz declara <code>okf_version</code> y reglas <code>x-knopher</code> opcionales (omite con <code>--no-policy</code>).',
             'foot.stack':
-              'go 1.27+ · cero deps · <code>CGO_ENABLED=0</code> · <code>os.OpenRoot</code>',
+              'go 1.27.4+ · cero deps · <code>CGO_ENABLED=0</code> · <code>os.OpenRoot</code>',
             'foot.exits': 'salida <code>0</code> ok · <code>1</code> fallo · <code>2</code> uso/E-S',
           },
         };
@@ -1616,6 +1643,7 @@ knp --root ./wiki validate --strict</code></pre>
         const apply = () => {
           document.documentElement.lang = locale;
           document.title = t('meta.title');
+          document.querySelector('.gb-link').setAttribute('aria-label', t('nav.studio'));
           const descEl = document.querySelector('meta[name="description"]');
           if (descEl) descEl.setAttribute('content', t('meta.desc'));
           document.querySelectorAll('[data-i18n]').forEach((el) => {

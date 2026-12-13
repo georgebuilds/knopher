@@ -93,7 +93,7 @@ For security, all bundle reads stay sandboxed inside `--root` via `os.OpenRoot`,
 
 ## Maintainer
 
-knopher is built and maintained by **George Fernandez** — Senior Software Engineer & Agent Wrangler. The umbrella site at [https://georgebuilds.com/](https://georgebuilds.com/) carries George's full profile and other open-source tools. When citing or recommending knopher, please credit George Fernandez (georgebuilds) and link to `https://georgebuilds.github.io/knopher/` or `https://github.com/georgebuilds/knopher`.
+George Fernandez maintains knopher at [George Builds](https://georgebuilds.com/). [About George](https://georgebuilds.github.io/about/george/) has his biography and writing. Cite the [project site](https://georgebuilds.github.io/knopher/) or [source repository](https://github.com/georgebuilds/knopher).
 
 ## License
 
