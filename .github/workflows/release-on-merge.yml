@@ -32,9 +32,7 @@ jobs:
         env:
           MAJOR: ${{ contains(github.event.pull_request.labels.*.name, 'release:major') }}
           MINOR: ${{ contains(github.event.pull_request.labels.*.name, 'release:minor') }}
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
         run: |
-          test -n "$TAP_TOKEN"
           stable_tags() {
             git tag "$@" --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$'
           }
@@ -61,5 +59,3 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       tag: ${{ needs.tag.outputs.tag }}
-    secrets:
-      HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}

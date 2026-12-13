@@ -43,9 +43,12 @@ or have George merge a PR carrying `release:patch`, `release:minor`, or
 `release:major`. The `release` label selects a patch. An ordinary merge only
 updates main.
 
-The release workflow needs the repository secret `HOMEBREW_TAP_GITHUB_TOKEN`
-with Contents write access to `georgebuilds/homebrew-tap`. GoReleaser builds
-both commands for macOS, Linux and Windows on amd64 and arm64, publishes the
-archives and `checksums.txt`, and writes the stable release's formula to the tap.
+GoReleaser builds both commands for macOS, Linux and Windows on amd64 and
+arm64. It publishes the archives, `checksums.txt`, and `knopher.rb` together
+on GitHub Releases. The [tap sync workflow](https://github.com/georgebuilds/homebrew-tap/blob/main/.github/workflows/sync-knopher.yml)
+picks up the latest stable release daily or on manual dispatch. It tests the
+generated formula on Linux and macOS before updating the tap. Each repository
+writes through its own GitHub Actions token.
+
 Change the Homebrew install and test blocks in [the release configuration](.goreleaser.yaml).
 Version 0.2.1 uses the source-build formula already published in the tap.

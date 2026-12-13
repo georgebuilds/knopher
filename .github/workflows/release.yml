@@ -8,9 +8,6 @@ on:
       tag:
         type: string
         required: true
-    secrets:
-      HOMEBREW_TAP_GITHUB_TOKEN:
-        required: true
 
 permissions:
   contents: read
@@ -29,14 +26,9 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test ./...
-      - name: Check tap publisher is configured
-        env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
-        run: test -n "$TAP_TOKEN"
       - uses: goreleaser/goreleaser-action@v7
         with:
           version: v2.20.6
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}

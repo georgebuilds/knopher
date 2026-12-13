@@ -27,15 +27,18 @@ archives:
 checksum:
   name_template: checksums.txt
 
+release:
+  extra_files:
+    - glob: dist/homebrew/Formula/knopher.rb
+
 brews:
   - name: knopher
     repository:
       owner: georgebuilds
       name: homebrew-tap
       branch: main
-      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
     directory: Formula
-    skip_upload: auto
+    skip_upload: true
     homepage: https://github.com/georgebuilds/knopher
     description: Zero-dependency local CLI for OKF v0.3 Markdown knowledge bundles
     license: MIT
