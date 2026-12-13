@@ -58,7 +58,7 @@
         "url": "https://georgebuilds.github.io/knopher/",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "macOS, Linux, Windows",
-        "softwareVersion": "0.1.0",
+        "softwareVersion": "0.2.1",
         "description": "Zero-dependency, zero-CGO Go CLI for searching, reading, traversing, and validating Open Knowledge Format (OKF) v0.3 Markdown knowledge bundles directly from disk.",
         "license": "https://opensource.org/licenses/MIT",
         "codeRepository": "https://github.com/georgebuilds/knopher",
@@ -969,6 +969,28 @@
         border: 0;
       }
 
+      .wiki-guide {
+        grid-column: 1 / -1;
+        min-width: 0;
+        max-width: 84ch;
+        width: 100%;
+        margin-inline: auto;
+        display: grid;
+        gap: 12px;
+        padding-block: 24px;
+        line-height: 1.55;
+      }
+      .wiki-guide h2, .wiki-guide h3, .wiki-guide p { margin: 0; }
+      .wiki-guide h3 { flex: 1; font-size: 14px; }
+      .wiki-guide .terminal { min-width: 0; }
+      .wiki-guide .spec-out {
+        min-height: 0;
+        max-height: none;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font-size: 13px;
+      }
+
       /* ===== Responsive ===== */
       @media (max-width: 980px) {
         .center {
@@ -1076,7 +1098,7 @@
           </a>
           <span class="brand-sep" aria-hidden="true">/</span>
           <span>knopher<span class="glyph">.</span></span>
-          <span class="brand-tag">v0.1.0 · okf v0.3 · mit</span>
+          <span class="brand-tag">v0.2.1 · okf v0.3 · mit</span>
         </div>
 
         <nav class="links" aria-label="primary">
@@ -1152,6 +1174,8 @@
               builds with <code>CGO_ENABLED=0</code><span class="dot-sep">·</span>installs both <code>knopher</code> and the <code>knp</code> symlink
             </p>
           </div>
+
+          <a class="link" href="#three-file-wiki" data-i18n="wiki.link">Try the three-file wiki ↓</a>
 
           <ul class="ticks" role="list">
             <li class="tick" data-i18n-html="cap.search">
@@ -1362,6 +1386,79 @@ Sum of `refund_cents` must never exceed captured `payments.amount_cents`.
             </div>
           </div>
         </aside>
+        <section class="wiki-guide" id="three-file-wiki">
+          <h2 data-i18n="wiki.title">Find a broken wiki link</h2>
+          <p data-i18n="wiki.intro">Use an empty directory and a POSIX shell. The field guide has an index and two notes.</p>
+          <p data-i18n="wiki.archive">On Linux x86-64, install the release in this directory. If knp is already on your PATH, check its version and continue with the wiki.</p>
+          <div class="terminal">
+            <div class="spec-cmdbar">
+              <h3 data-i18n="wiki.install">Install v0.2.1 · Linux x86-64</h3>
+              <button class="copy" type="button" data-copy-target="wiki-install" data-i18n="btn.copy">copy</button>
+            </div>
+            <pre class="spec-out"><code id="wiki-install">release=https://github.com/georgebuilds/knopher/releases/download/v0.2.1
+archive=knopher_0.2.1_linux_amd64.tar.gz
+curl -fsSLO "$release/$archive" &amp;&amp;
+curl -fsSLO "$release/checksums.txt" &amp;&amp;
+sha256sum --check --ignore-missing checksums.txt &amp;&amp;
+mkdir bin &amp;&amp; tar -xzf "$archive" -C bin knopher knp &amp;&amp;
+export PATH="$PWD/bin:$PATH" &amp;&amp; knp --version</code></pre>
+          </div>
+          <pre class="spec-out"><code>knopher_0.2.1_linux_amd64.tar.gz: OK
+knp 0.2.1</code></pre>
+          <div class="terminal">
+            <div class="spec-cmdbar">
+              <h3 data-i18n="wiki.setup">Create the three Markdown files</h3>
+              <button class="copy" type="button" data-copy-target="wiki-setup" data-i18n="btn.copy">copy</button>
+            </div>
+            <pre class="spec-out"><code id="wiki-setup">mkdir wiki &amp;&amp; (
+cd wiki || exit 1
+cat &gt;index.md &lt;&lt;'MD'
+---
+okf_version: "0.3"
+---
+# Field guide
+
+- [Packing list](packing.md)
+- [Trail map](map.md)
+MD
+cat &gt;packing.md &lt;&lt;'MD'
+---
+type: note
+title: Packing list
+---
+Pack the [trail map](maps.md).
+MD
+cat &gt;map.md &lt;&lt;'MD'
+---
+type: note
+title: Trail map
+---
+Follow the creek to the footbridge.
+MD
+)</code></pre>
+          </div>
+          <div class="terminal">
+            <div class="spec-cmdbar">
+              <h3 data-i18n="wiki.broken">Check the links</h3>
+              <button class="copy" type="button" data-copy-target="wiki-broken" data-i18n="btn.copy">copy</button>
+            </div>
+            <pre class="spec-out"><code id="wiki-broken">knp --root ./wiki validate --strict</code></pre>
+          </div>
+          <pre class="spec-out"><code>warning  okf/unresolved-link             packing.md:5  unresolved link target "maps.md"
+Validated 2 concept(s): 0 error(s), 1 warning(s).</code></pre>
+          <p data-i18n="wiki.diagnosis">Exit 1. Line 5 of packing.md links to maps.md. The file in the wiki is named map.md.</p>
+          <div class="terminal">
+            <div class="spec-cmdbar">
+              <h3 data-i18n="wiki.repair">Fix the filename and check again</h3>
+              <button class="copy" type="button" data-copy-target="wiki-repair" data-i18n="btn.copy">copy</button>
+            </div>
+            <pre class="spec-out"><code id="wiki-repair">sed 's/(maps\.md)/(map.md)/' wiki/packing.md &gt; wiki/packing.tmp &amp;&amp;
+mv wiki/packing.tmp wiki/packing.md &amp;&amp;
+knp --root ./wiki validate --strict</code></pre>
+          </div>
+          <pre class="spec-out"><code>Validated 2 concept(s): 0 error(s), 0 warning(s).</code></pre>
+          <p data-i18n="wiki.pass">Exit 0. Both notes pass strict validation.</p>
+        </section>
       </main>
 
       <footer class="footnote">
@@ -1389,6 +1486,16 @@ Sum of `refund_cents` must never exceed captured `payments.amount_cents`.
 
         const dict = {
           en: {
+            "wiki.title": "Find a broken wiki link",
+            "wiki.intro": "Use an empty directory and a POSIX shell. The field guide has an index and two notes.",
+            "wiki.archive": "On Linux x86-64, install the release in this directory. If knp is already on your PATH, check its version and continue with the wiki.",
+            "wiki.install": "Install v0.2.1 · Linux x86-64",
+            "wiki.setup": "Create the three Markdown files",
+            "wiki.broken": "Check the links",
+            "wiki.diagnosis": "Exit 1. Line 5 of packing.md links to maps.md. The file in the wiki is named map.md.",
+            "wiki.repair": "Fix the filename and check again",
+            "wiki.pass": "Exit 0. Both notes pass strict validation.",
+            "wiki.link": "Try the three-file wiki ↓",
             'meta.title': 'knopher (knp) — query, traverse, and validate OKF v0.3 markdown wikis',
             'meta.desc':
               'Zero-dependency, zero-CGO Go CLI for searching, reading, traversing, and validating Open Knowledge Format (OKF) v0.3 Markdown knowledge bundles directly from disk.',
@@ -1434,6 +1541,16 @@ Sum of `refund_cents` must never exceed captured `payments.amount_cents`.
             'foot.exits': 'exit <code>0</code> ok · <code>1</code> fail · <code>2</code> usage/io',
           },
           es: {
+            "wiki.title": "Encuentra un enlace roto en la wiki",
+            "wiki.intro": "Usa un directorio vacío y un intérprete POSIX. La guía de campo tiene un índice y dos notas.",
+            "wiki.archive": "En Linux x86-64, instala la versión publicada en este directorio. Si knp ya está en tu PATH, comprueba su versión y continúa con la wiki.",
+            "wiki.install": "Instala v0.2.1 · Linux x86-64",
+            "wiki.setup": "Crea los tres archivos Markdown",
+            "wiki.broken": "Comprueba los enlaces",
+            "wiki.diagnosis": "Código de salida 1. La línea 5 de packing.md enlaza a maps.md. El archivo de la wiki se llama map.md.",
+            "wiki.repair": "Corrige el nombre del archivo y vuelve a comprobarlo",
+            "wiki.pass": "Código de salida 0. Ambas notas pasan la validación estricta.",
+            "wiki.link": "Prueba la wiki de tres archivos ↓",
             'meta.title': 'knopher (knp) — busca, recorre y valida wikis markdown OKF v0.3',
             'meta.desc':
               'CLI en Go sin dependencias ni CGO para buscar, leer, recorrer y validar repositorios de conocimiento Markdown en formato OKF v0.3 directo del disco.',
@@ -1604,7 +1721,7 @@ Sum of `refund_cents` must never exceed captured `payments.amount_cents`.
       (() => {
         const COMMANDS = {
           brew: 'brew install georgebuilds/tap/knopher',
-          go: 'CGO_ENABLED=0 go install github.com/georgebuilds/knopher/cmd/...@latest',
+          go: 'CGO_ENABLED=0 go install -ldflags="-X github.com/georgebuilds/knopher/internal/cli.Version=0.2.1" github.com/georgebuilds/knopher/cmd/...@v0.2.1',
         };
         const tabs = Array.from(document.querySelectorAll('[data-install]'));
         const cmdEl = document.getElementById('install-cmd');
