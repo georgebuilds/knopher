@@ -1,0 +1,70 @@
+version: 2
+project_name: knopher
+
+builds:
+  - &build
+    id: knopher
+    main: ./cmd/knopher
+    binary: knopher
+    env: [CGO_ENABLED=0]
+    goos: [darwin, linux, windows]
+    goarch: [amd64, arm64]
+    ldflags:
+      - -s -w -X github.com/georgebuilds/knopher/internal/cli.Version={{ .Version }}
+  - <<: *build
+    id: knp
+    main: ./cmd/knp
+    binary: knp
+
+archives:
+  - name_template: "knopher_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files: [LICENSE, README.md]
+
+checksum:
+  name_template: checksums.txt
+
+release:
+  extra_files:
+    - glob: dist/homebrew/Formula/knopher.rb
+
+brews:
+  - name: knopher
+    repository:
+      owner: georgebuilds
+      name: homebrew-tap
+      branch: main
+    directory: Formula
+    skip_upload: true
+    homepage: https://github.com/georgebuilds/knopher
+    description: Zero-dependency local CLI for OKF v0.3 Markdown knowledge bundles
+    license: MIT
+    install: |
+      bin.install "knopher"
+      bin.install_symlink "knopher" => "knp"
+    test: |
+      (testpath/"index.md").write <<~MD
+        ---
+        okf_version: "0.3"
+        title: Test Bundle
+        ---
+      MD
+      (testpath/"orders.md").write <<~MD
+        ---
+        type: Metric
+        title: Customer Orders
+        tags: [sales]
+        status: stable
+        ---
+
+        # Overview
+
+        Recognized customer orders.
+      MD
+
+      system bin/"knopher", "--root", testpath, "validate", "--strict"
+      assert_match "orders.md", shell_output("#{bin}/knp --root #{testpath} search orders")
+      assert_match "knp #{version}", shell_output("#{bin}/knp --version")

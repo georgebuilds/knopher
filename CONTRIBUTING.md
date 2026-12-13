@@ -35,3 +35,20 @@ Use the worktree lifecycle scripts from the repository root when spinning up or 
 
 - `scripts/tree-bootstrap.sh` verifies the Go toolchain against `go.mod`, ensures the shared Go build cache (`GOCACHE`) is ready across sibling worktrees, and hydrates optional `landing/` Node dependencies if a lockfile is present.
 - `scripts/tree-teardown.sh` removes worktree-local build and test artifacts (`knopher`, `knp`, `bin/`, `coverage.txt`, `*.test`, `*.out`, and any local `node_modules/`) while preserving `.notes/` and shared caches for sibling worktrees.
+
+## Publishing Knopher
+
+Get George's approval for the version before tagging. Push an approved semver tag
+or have George merge a PR carrying `release:patch`, `release:minor`, or
+`release:major`. The `release` label selects a patch. An ordinary merge only
+updates main.
+
+GoReleaser builds both commands for macOS, Linux and Windows on amd64 and
+arm64. It publishes the archives, `checksums.txt`, and `knopher.rb` together
+on GitHub Releases. The [tap sync workflow](https://github.com/georgebuilds/homebrew-tap/blob/main/.github/workflows/sync-knopher.yml)
+picks up the latest stable release daily or on manual dispatch. It tests the
+generated formula on Linux and macOS before updating the tap. Each repository
+writes through its own GitHub Actions token.
+
+Change the Homebrew install and test blocks in [the release configuration](.goreleaser.yaml).
+Version 0.2.1 uses the source-build formula already published in the tap.
