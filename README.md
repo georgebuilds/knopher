@@ -9,6 +9,8 @@ Knopher is a zero-dependency, zero-CGO Go CLI for searching, reading, traversing
 
 ## Install
 
+The [v0.2.1 release](https://github.com/georgebuilds/knopher/releases/tag/v0.2.1) includes binaries for Linux, macOS, and Windows. [Try the three-file wiki](https://georgebuilds.github.io/knopher/#three-file-wiki) to install the Linux x86-64 archive, locate a broken Markdown link, and verify the repair.
+
 ### Homebrew
 
 ```sh

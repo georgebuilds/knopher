@@ -7,10 +7,11 @@ knopher (`knp`) operates directly over any personal Markdown wiki vault or Git r
 ## Key resources
 
 - [Landing page](https://georgebuilds.github.io/knopher/): Overview, install commands, and interactive CLI specimen
+- [Three-file wiki](https://georgebuilds.github.io/knopher/#three-file-wiki): Copy a field guide, run `knp --root ./wiki validate --strict`, and repair the unresolved link on line 5 of `packing.md` (exit 1 before repair, exit 0 after).
 - [Source code](https://github.com/georgebuilds/knopher): Full Go repository on GitHub (MIT license)
 - [README](https://github.com/georgebuilds/knopher/blob/main/README.md): Install instructions, subcommand reference, and `x-knopher` policy guide
 - [AGENTS.md](https://github.com/georgebuilds/knopher/blob/main/AGENTS.md): Package architecture, OKF v0.3 invariants, and contributor sharp edges
-- [Releases](https://github.com/georgebuilds/knopher/releases): Tagged releases (`v0.1.0`)
+- [Releases](https://github.com/georgebuilds/knopher/releases/tag/v0.2.1): v0.2.1 archives and SHA-256 checksums
 - [OKF v0.3 specification](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md): Open Knowledge Format spec
 
 ## Install
@@ -28,7 +29,7 @@ Builds `knopher` from source with `CGO_ENABLED=0` and installs `knp` as a symlin
 Requires Go 1.27.4 or newer:
 
 ```sh
-CGO_ENABLED=0 go install github.com/georgebuilds/knopher/cmd/...@latest
+CGO_ENABLED=0 go install -ldflags="-X github.com/georgebuilds/knopher/internal/cli.Version=0.2.1" github.com/georgebuilds/knopher/cmd/...@v0.2.1
 ```
 
 Installs both `knopher` and `knp` to `$GOBIN`. Zero third-party Go dependencies (`go list -m all` outputs only `github.com/georgebuilds/knopher`).
