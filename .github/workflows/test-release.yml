@@ -1,0 +1,52 @@
+name: Test release packaging
+
+on:
+  pull_request:
+    paths:
+      - .goreleaser.yaml
+      - .github/workflows/release*.yml
+      - .github/workflows/test-release.yml
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          version: v2.20.6
+          args: release --snapshot --clean
+      - name: Verify the archives, Homebrew formula and native binaries
+        working-directory: dist
+        run: |
+          version=$(jq -er .version metadata.json)
+          sha256sum --check checksums.txt
+          formula=homebrew/Formula/knopher.rb
+          ruby -c "$formula"
+          for os in linux darwin windows; do
+            for arch in amd64 arm64; do
+              archive="knopher_${version}_${os}_${arch}"
+              if [[ "$os" == windows ]]; then
+                unzip -Z1 "$archive.zip" | grep -Fx knopher.exe
+                unzip -Z1 "$archive.zip" | grep -Fx knp.exe
+              else
+                tar -tzf "$archive.tar.gz" | grep -Fx knopher
+                tar -tzf "$archive.tar.gz" | grep -Fx knp
+                grep -F "$archive.tar.gz" "$formula"
+                digest=$(sha256sum "$archive.tar.gz" | cut -d' ' -f1)
+                grep -F "sha256 \"$digest\"" "$formula"
+              fi
+            done
+          done
+          tar -xzf "knopher_${version}_linux_amd64.tar.gz" knopher knp
+          test "$(./knopher --version)" = "knopher $version"
+          test "$(./knp --version)" = "knp $version"
