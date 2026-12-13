@@ -1,7 +1,8 @@
 name: Release on approved merge
 
 on:
-  pull_request:
+  # The owner-approved merge commit is on main, including for fork PRs.
+  pull_request_target:
     branches: [main]
     types: [closed]
 
@@ -33,12 +34,14 @@ jobs:
           MAJOR: ${{ contains(github.event.pull_request.labels.*.name, 'release:major') }}
           MINOR: ${{ contains(github.event.pull_request.labels.*.name, 'release:minor') }}
         run: |
+          set -euo pipefail
           stable_tags() {
             git tag "$@" --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$'
           }
           tag=$(stable_tags --points-at HEAD | sed -n '1p') || true
           if [[ -z "$tag" ]]; then
             latest=$(stable_tags | sed -n '1p')
+            git merge-base --is-ancestor "$latest" HEAD
             IFS=. read -r major minor patch <<< "${latest#v}"
             if [[ "$MAJOR" == true ]]; then
               tag="v$((major + 1)).0.0"
