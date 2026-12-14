@@ -10,18 +10,19 @@ import (
 
 // Document is the in-memory search projection of a concept.
 type Document struct {
-	Source       int // Optional opaque caller-assigned source index echoed to Hit.Source.
-	Path         string
-	Title        string
-	Type         string
-	Description  string
-	Tags         []string
-	Body         string
-	Status       string
-	StatusKnown  bool
-	Stale        bool
-	TrustTier    string
-	SupersededBy string
+	Source        int // Optional opaque caller-assigned source index echoed to Hit.Source.
+	Path          string
+	Title         string
+	Type          string
+	Description   string
+	Tags          []string
+	Body          string
+	BodyStartLine int // Optional 1-based file line where Body begins (defaults to 1 when <= 0).
+	Status        string
+	StatusKnown   bool
+	Stale         bool
+	TrustTier     string
+	SupersededBy  string
 }
 
 // Options configures filtering, ranking limits, and snippet sizing.
@@ -33,6 +34,9 @@ type Options struct {
 	Current       bool
 	Limit         int
 	MaxSnippetLen int
+	// Filter optionally restricts candidate hits using a caller-supplied
+	// predicate evaluated after corpus IDF statistics are computed.
+	Filter func(Document) bool
 }
 
 // Hit is a single ranked search result.
@@ -46,6 +50,7 @@ type Hit struct {
 	TrustTier    string  `json:"trust_tier"`
 	SupersededBy string  `json:"superseded_by"`
 	Score        float64 `json:"score"`
+	Line         int     `json:"line,omitempty"`
 	Snippet      string  `json:"snippet"`
 }
 
@@ -240,6 +245,7 @@ func Search(docs []Document, query string, opts Options) Response {
 	hits := make([]Hit, 0, len(ranked))
 	for _, candidate := range ranked {
 		doc := candidate.doc
+		snippet, line := extractSnippetWithLine(doc.Body, doc.BodyStartLine, doc.Description, qSet, opts.MaxSnippetLen)
 		hits = append(hits, Hit{
 			Source:       doc.Source,
 			Path:         doc.Path,
@@ -250,7 +256,8 @@ func Search(docs []Document, query string, opts Options) Response {
 			TrustTier:    doc.TrustTier,
 			SupersededBy: doc.SupersededBy,
 			Score:        candidate.score,
-			Snippet:      extractSnippet(doc.Body, doc.Description, qSet, opts.MaxSnippetLen),
+			Line:         line,
+			Snippet:      snippet,
 		})
 	}
 	return Response{Total: total, Hits: hits}
@@ -301,6 +308,9 @@ func matchesFilters(d *Document, opts Options) bool {
 			return false
 		}
 	}
+	if opts.Filter != nil && !opts.Filter(*d) {
+		return false
+	}
 	return true
 }
 
@@ -325,25 +335,45 @@ func Tokenize(s string) []string {
 	return tokens
 }
 
-// extractSnippet returns a bounded single-line snippet centered around the densest
-// match window in body, falling back to description when body has no matches.
-func extractSnippet(body, description string, qSet map[string]bool, maxLen int) string {
-	cleanBody := flattenMarkdown(body)
+type flatLine struct {
+	start int
+	line  int
+}
+
+// extractSnippetWithLine returns a bounded single-line snippet centered around
+// the densest match window in body along with the 1-based source file line of
+// the match anchor. When body contains no matched terms, it falls back to
+// description (or the start of body) with line 1.
+func extractSnippetWithLine(body string, bodyStartLine int, description string, qSet map[string]bool, maxLen int) (string, int) {
+	cleanBody, spans := flattenMarkdownWithLines(body, bodyStartLine)
 	if cleanBody != "" {
-		if win, found := bestMatchWindow(cleanBody, qSet, maxLen); found {
-			return win
+		if win, anchor, found := bestMatchWindow(cleanBody, qSet, maxLen); found {
+			return win, lineAtOffset(spans, anchor)
 		}
 	}
 	if desc := collapseWS(description); desc != "" {
-		return truncateRunes(desc, maxLen)
+		return truncateRunes(desc, maxLen), 1
 	}
 	if cleanBody != "" {
-		return truncateRunes(cleanBody, maxLen)
+		return truncateRunes(cleanBody, maxLen), 1
 	}
-	return ""
+	return "", 1
 }
 
-func bestMatchWindow(text string, qSet map[string]bool, maxLen int) (string, bool) {
+func lineAtOffset(spans []flatLine, offset int) int {
+	if len(spans) == 0 {
+		return 1
+	}
+	idx := sort.Search(len(spans), func(i int) bool {
+		return spans[i].start > offset
+	}) - 1
+	if idx < 0 {
+		return spans[0].line
+	}
+	return spans[idx].line
+}
+
+func bestMatchWindow(text string, qSet map[string]bool, maxLen int) (string, int, bool) {
 	type tokSpan struct {
 		start int
 		end   int
@@ -377,7 +407,7 @@ func bestMatchWindow(text string, qSet map[string]bool, maxLen int) (string, boo
 		}
 	}
 	if len(matches) == 0 {
-		return "", false
+		return "", 0, false
 	}
 
 	// Pick the match anchor whose window covers the highest count of distinct + total matched terms.
@@ -435,18 +465,22 @@ func bestMatchWindow(text string, qSet map[string]bool, maxLen int) (string, boo
 	if end < len(text) {
 		slice = slice + "..."
 	}
-	return slice, true
+	return slice, bestAnchor, true
 }
 
 func isRuneStart(b byte) bool {
 	return (b & 0xC0) != 0x80
 }
 
-func flattenMarkdown(body string) string {
+func flattenMarkdownWithLines(body string, bodyStartLine int) (string, []flatLine) {
+	if bodyStartLine <= 0 {
+		bodyStartLine = 1
+	}
 	lines := strings.Split(body, "\n")
-	var parts []string
+	var sb strings.Builder
+	var spans []flatLine
 	inFence := false
-	for _, ln := range lines {
+	for i, ln := range lines {
 		t := strings.TrimSpace(ln)
 		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
 			inFence = !inFence
@@ -459,9 +493,17 @@ func flattenMarkdown(body string) string {
 		if !inFence && strings.HasPrefix(t, "#") {
 			t = strings.TrimSpace(strings.TrimLeft(t, "#"))
 		}
-		parts = append(parts, t)
+		collapsed := collapseWS(t)
+		if collapsed == "" {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteByte(' ')
+		}
+		spans = append(spans, flatLine{start: sb.Len(), line: bodyStartLine + i})
+		sb.WriteString(collapsed)
 	}
-	return collapseWS(strings.Join(parts, " "))
+	return sb.String(), spans
 }
 
 func collapseWS(s string) string {

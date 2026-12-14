@@ -447,3 +447,84 @@ func BenchmarkLimitedSnippetGeneration(b *testing.B) {
 		}
 	}
 }
+
+func TestHitLineAndCustomFilter(t *testing.T) {
+	docs := []Document{
+		{
+			Path:          "tables/orders.md",
+			Title:         "Customer Orders",
+			Type:          "Table",
+			Description:   "Canonical order rows.",
+			Tags:          []string{"billing"},
+			Body:          "\n# Overview\n\nIntro paragraph.\n\n```sql\nSELECT 1\n```\n\nLatency SLA breaches alert oncall.\n",
+			BodyStartLine: 7,
+			Status:        "stable",
+			StatusKnown:   true,
+			TrustTier:     "human-reviewed",
+		},
+		{
+			Path:          "playbooks/oncall.md",
+			Title:         "Oncall Playbook",
+			Type:          "Playbook",
+			Description:   "Escalation workflow for latency incidents.",
+			Tags:          []string{"ops"},
+			Body:          "# Steps\n\nCheck dashboards first.\n",
+			BodyStartLine: 5,
+			Status:        "stable",
+			StatusKnown:   true,
+			TrustTier:     "unverified",
+		},
+	}
+
+	// BodyStartLine=7:
+	// line 7: ""
+	// line 8: "# Overview"
+	// line 9: ""
+	// line 10: "Intro paragraph."
+	// line 11: ""
+	// line 12: "```sql"
+	// line 13: "SELECT 1"
+	// line 14: "```"
+	// line 15: ""
+	// line 16: "Latency SLA breaches alert oncall."
+	resp := Search(docs, "breaches", Options{})
+	if len(resp.Hits) != 1 {
+		t.Fatalf("expected 1 hit, got %+v", resp.Hits)
+	}
+	if resp.Hits[0].Line != 16 {
+		t.Fatalf("Hit.Line = %d, want 16 (snippet=%q)", resp.Hits[0].Line, resp.Hits[0].Snippet)
+	}
+
+	// Match only in description/title (not in body) yields line 1.
+	metaResp := Search(docs, "escalation", Options{})
+	if len(metaResp.Hits) != 1 || metaResp.Hits[0].Path != "playbooks/oncall.md" {
+		t.Fatalf("expected playbooks/oncall.md hit, got %+v", metaResp.Hits)
+	}
+	if metaResp.Hits[0].Line != 1 {
+		t.Fatalf("metadata-only Hit.Line = %d, want 1", metaResp.Hits[0].Line)
+	}
+
+	// Custom Options.Filter filters results without changing corpus IDF.
+	unfiltered := Search(docs, "latency", Options{})
+	filtered := Search(docs, "latency", Options{
+		Filter: func(d Document) bool {
+			return d.TrustTier == "human-reviewed"
+		},
+	})
+	if unfiltered.Total != 2 || filtered.Total != 1 || len(filtered.Hits) != 1 {
+		t.Fatalf("unexpected filter counts: unfiltered=%d filtered=%+v", unfiltered.Total, filtered)
+	}
+	if filtered.Hits[0].Path != "tables/orders.md" {
+		t.Fatalf("unexpected filtered hit: %+v", filtered.Hits[0])
+	}
+	// Score for tables/orders.md must match unfiltered score (proving corpus IDF was unchanged).
+	var unfilteredOrdersScore float64
+	for _, h := range unfiltered.Hits {
+		if h.Path == "tables/orders.md" {
+			unfilteredOrdersScore = h.Score
+		}
+	}
+	if filtered.Hits[0].Score != unfilteredOrdersScore {
+		t.Fatalf("Filter altered corpus IDF score: got %v, want %v", filtered.Hits[0].Score, unfilteredOrdersScore)
+	}
+}

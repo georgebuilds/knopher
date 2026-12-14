@@ -527,3 +527,50 @@ func TestReferenceDefinitionWithEmptyDestination(t *testing.T) {
 		}
 	}
 }
+
+func TestLineTextAndSectionBody(t *testing.T) {
+	src := []byte("---\r\ntype: Note\r\n---\r\n# Intro\r\nSee [orders](orders.md).\r\n## Details\nFinal line")
+
+	if got := LineText(src, 0); got != "" {
+		t.Fatalf("LineText(0) = %q, want empty", got)
+	}
+	if got := LineText(src, 1); got != "---" {
+		t.Fatalf("LineText(1) = %q, want ---", got)
+	}
+	if got := LineText(src, 5); got != "See [orders](orders.md)." {
+		t.Fatalf("LineText(5) = %q", got)
+	}
+	if got := LineText(src, 7); got != "Final line" {
+		t.Fatalf("LineText(7) = %q, want Final line", got)
+	}
+	if got := LineText(src, 8); got != "" {
+		t.Fatalf("LineText(8) = %q, want empty", got)
+	}
+	if got := LineText(nil, 1); got != "" {
+		t.Fatalf("LineText(nil, 1) = %q, want empty", got)
+	}
+
+	// Trailing newline should not create an extra non-empty line beyond EOF.
+	trailing := []byte("alpha\nbeta\n")
+	if got := LineText(trailing, 2); got != "beta" {
+		t.Fatalf("LineText(trailing, 2) = %q, want beta", got)
+	}
+	if got := LineText(trailing, 3); got != "" {
+		t.Fatalf("LineText(trailing, 3) = %q, want empty", got)
+	}
+
+	res := Scan(src, 20, 4)
+	h, _, err := ResolveHeading(res.Headings, "details")
+	if err != nil {
+		t.Fatalf("ResolveHeading failed: %v", err)
+	}
+	if got := SectionBody(src, h); got != "## Details\nFinal line" {
+		t.Fatalf("SectionBody = %q", got)
+	}
+	if got := SectionBody(src, Heading{StartByte: -1, EndByte: 2}); got != "" {
+		t.Fatalf("out-of-bounds SectionBody = %q, want empty", got)
+	}
+	if got := SectionBody(src, Heading{StartByte: 10, EndByte: len(src) + 5}); got != "" {
+		t.Fatalf("past-end SectionBody = %q, want empty", got)
+	}
+}

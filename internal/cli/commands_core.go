@@ -16,15 +16,41 @@ import (
 
 // --- search ---
 
+type cliSearchHit struct {
+	Path         string  `json:"path"`
+	Title        string  `json:"title"`
+	Type         string  `json:"type"`
+	Status       string  `json:"status"`
+	Stale        bool    `json:"stale"`
+	TrustTier    string  `json:"trust_tier"`
+	SupersededBy string  `json:"superseded_by"`
+	Score        float64 `json:"score"`
+	Snippet      string  `json:"snippet"`
+}
+
+func toCLISearchHit(h search.Hit) cliSearchHit {
+	return cliSearchHit{
+		Path:         h.Path,
+		Title:        h.Title,
+		Type:         h.Type,
+		Status:       h.Status,
+		Stale:        h.Stale,
+		TrustTier:    h.TrustTier,
+		SupersededBy: h.SupersededBy,
+		Score:        h.Score,
+		Snippet:      h.Snippet,
+	}
+}
+
 type searchJSONEnvelope struct {
-	Query   string       `json:"query"`
-	Total   int          `json:"total"`
-	Results []search.Hit `json:"results"`
+	Query   string         `json:"query"`
+	Total   int            `json:"total"`
+	Results []cliSearchHit `json:"results"`
 }
 
 type multiRootHit struct {
 	Root string `json:"root"`
-	search.Hit
+	cliSearchHit
 }
 
 type multiRootSearchJSON struct {
@@ -181,8 +207,8 @@ func runSearch(cfg globalConfig, args []string, env Env) int {
 			results := make([]multiRootHit, len(resp.Hits))
 			for i, h := range resp.Hits {
 				results[i] = multiRootHit{
-					Root: rootPaths[h.Source],
-					Hit:  h,
+					Root:         rootPaths[h.Source],
+					cliSearchHit: toCLISearchHit(h),
 				}
 			}
 			return writeJSON(env.Out, env.Err, cfg.prog, multiRootSearchJSON{
@@ -192,10 +218,14 @@ func runSearch(cfg globalConfig, args []string, env Env) int {
 				Results: results,
 			})
 		}
+		results := make([]cliSearchHit, len(resp.Hits))
+		for i, h := range resp.Hits {
+			results[i] = toCLISearchHit(h)
+		}
 		return writeJSON(env.Out, env.Err, cfg.prog, searchJSONEnvelope{
 			Query:   query,
 			Total:   resp.Total,
-			Results: resp.Hits,
+			Results: results,
 		})
 	}
 
