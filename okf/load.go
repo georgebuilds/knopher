@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -463,25 +464,61 @@ func readBounded(f *os.File, maxBytes int64) ([]byte, bool, error) {
 		return raw, false, err
 	}
 
+	// Compute an overflow-safe upper cap in int (at most maxBytes+1 so we can
+	// detect a file growing past maxBytes without unbounded allocation, clamped
+	// to math.MaxInt for 32-bit platforms and maxBytes == math.MaxInt64).
+	var maxCap int
+	if maxBytes >= int64(math.MaxInt) {
+		maxCap = math.MaxInt
+	} else {
+		maxCap = int(maxBytes) + 1
+	}
+
 	// Read directly into a single preallocated buffer (matching os.ReadFile),
-	// capping growth at maxBytes+1 so files that grow concurrently cannot trigger
+	// capping growth at maxCap so files that grow concurrently cannot trigger
 	// unbounded allocations.
-	initCap := int(fi.Size()) + 1
+	size := fi.Size()
+	var initCap int
+	switch {
+	case size <= 0:
+		initCap = 512
+	case size >= int64(maxCap):
+		initCap = maxCap
+	default:
+		initCap = int(size) + 1
+	}
 	if initCap < 512 {
 		initCap = 512
 	}
-	if int64(initCap) > maxBytes+1 {
-		initCap = int(maxBytes + 1)
+	if initCap > maxCap {
+		initCap = maxCap
 	}
+
 	buf := make([]byte, 0, initCap)
 	for {
 		if len(buf) == cap(buf) {
 			if int64(len(buf)) > maxBytes {
 				return nil, true, nil
 			}
-			nextCap := cap(buf) * 2
-			if int64(nextCap) > maxBytes+1 {
-				nextCap = int(maxBytes + 1)
+			if cap(buf) >= maxCap {
+				var probe [1]byte
+				n, rerr := f.Read(probe[:])
+				if n > 0 {
+					return nil, true, nil
+				}
+				if rerr == io.EOF {
+					return buf, false, nil
+				}
+				if rerr != nil {
+					return nil, false, rerr
+				}
+				continue
+			}
+			var nextCap int
+			if cap(buf) > maxCap/2 {
+				nextCap = maxCap
+			} else {
+				nextCap = cap(buf) * 2
 			}
 			grown := make([]byte, len(buf), nextCap)
 			copy(grown, buf)

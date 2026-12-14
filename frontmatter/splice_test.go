@@ -365,3 +365,118 @@ func TestSpliceScalarErrors(t *testing.T) {
 		t.Fatal("expected error splicing through scalar parent")
 	}
 }
+
+func TestSpliceScalarFlowTrailingCommaAndCompactValues(t *testing.T) {
+	// 1. Trailing-comma flow mappings must not produce double commas.
+	trailingCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "trailing comma with space",
+			src:  "---\ntype: \"Note\"\ngenerated: { by: \"agent:carlos\", }\n---\nBody\n",
+		},
+		{
+			name: "trailing comma without space",
+			src:  "---\ntype: \"Note\"\ngenerated: { by: \"agent:carlos\",}\n---\nBody\n",
+		},
+		{
+			name: "multiline trailing comma with comment",
+			src:  "---\ntype: \"Note\"\ngenerated: {\n  by: \"agent:carlos\", # trailing comma\n}\n---\nBody\n",
+		},
+		{
+			name: "multiline comment containing comma without real trailing comma",
+			src:  "---\ntype: \"Note\"\ngenerated: {\n  by: \"agent:carlos\" # note, not a separator\n}\n---\nBody\n",
+		},
+	}
+	for _, tc := range trailingCases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := SpliceScalar([]byte(tc.src), "generated.at", "2026-12-14T16:00:00Z")
+			if err != nil {
+				t.Fatalf("SpliceScalar failed: %v", err)
+			}
+			if strings.Contains(string(out), ",,") {
+				t.Fatalf("double comma in output:\n%s", out)
+			}
+			doc, err := Parse(out)
+			if err != nil {
+				t.Fatalf("Parse spliced output failed: %v\n%s", err, out)
+			}
+			if n, _, ok := doc.Root.LookupPath("generated.by"); !ok || n.Value != "agent:carlos" {
+				t.Fatalf("generated.by = %#v", n)
+			}
+			if n, _, ok := doc.Root.LookupPath("generated.at"); !ok || n.Value != "2026-12-14T16:00:00Z" {
+				t.Fatalf("generated.at = %#v", n)
+			}
+		})
+	}
+
+	// 2. Compact flow values with zero space after ':' (val.startByte == colonEndByte).
+	compactCases := []string{
+		"---\ngenerated: {by:[1]}\n---\n",
+		"---\ngenerated: {by:{a: 1}}\n---\n",
+		"---\ngenerated: {\"by\":\"old\"}\n---\n",
+	}
+	for _, src := range compactCases {
+		out, err := SpliceScalar([]byte(src), "generated.by", "agent:carlos")
+		if err != nil {
+			t.Fatalf("SpliceScalar compact flow %q failed: %v", src, err)
+		}
+		doc, err := Parse(out)
+		if err != nil {
+			t.Fatalf("Parse compact flow output failed: %v\n%s", err, out)
+		}
+		if n, _, ok := doc.Root.LookupPath("generated.by"); !ok || n.Value != "agent:carlos" {
+			t.Fatalf("generated.by = %#v from %s", n, out)
+		}
+	}
+}
+
+func TestSpliceScalarKeepChompBlockScalarPreservesTrailingBlanks(t *testing.T) {
+	cases := []struct {
+		name     string
+		src      string
+		wantNote string
+	}{
+		{
+			name:     "literal keep chomp",
+			src:      "---\nmeta:\n  note: |+\n    hello\n\n\nother: 1\n---\nBody\n",
+			wantNote: "hello\n\n\n",
+		},
+		{
+			name:     "folded keep chomp",
+			src:      "---\nmeta:\n  note: >+\n    hello\n    world\n\n\nother: 1\n---\nBody\n",
+			wantNote: "hello world\n\n\n",
+		},
+		{
+			name:     "empty literal keep chomp",
+			src:      "---\nmeta:\n  note: |+\n\n\nother: 1\n---\nBody\n",
+			wantNote: "\n\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := SpliceScalar([]byte(tc.src), "meta.extra", "ok")
+			if err != nil {
+				t.Fatalf("SpliceScalar failed: %v", err)
+			}
+			doc, err := Parse(out)
+			if err != nil {
+				t.Fatalf("Parse failed: %v\n%s", err, out)
+			}
+			noteNode, _, ok := doc.Root.LookupPath("meta.note")
+			if !ok || noteNode.Value != tc.wantNote {
+				t.Fatalf("meta.note truncated or altered: got %q, want %q\nfull output:\n%s", noteNode.Value, tc.wantNote, out)
+			}
+			extraNode, _, ok := doc.Root.LookupPath("meta.extra")
+			if !ok || extraNode.Value != "ok" {
+				t.Fatalf("meta.extra = %#v, want ok", extraNode)
+			}
+			otherNode := doc.Root.Get("other")
+			if otherNode == nil || otherNode.IntVal != 1 {
+				t.Fatalf("other = %#v, want 1", otherNode)
+			}
+		})
+	}
+}

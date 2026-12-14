@@ -1153,9 +1153,16 @@ func (p *parser) parseBlockScalar(header string, parentIndent, lineNum, col, sta
 
 	// Count trailing blank lines.
 	trailingBlanks := 0
+	lastTrailingBlankEnd := 0
 	for len(collected) > 0 && collected[len(collected)-1].blank {
+		if trailingBlanks == 0 {
+			lastTrailingBlankEnd = collected[len(collected)-1].end
+		}
 		trailingBlanks++
 		collected = collected[:len(collected)-1]
+	}
+	if chomp == '+' && trailingBlanks > 0 && lastTrailingBlankEnd > endByte {
+		endByte = lastTrailingBlankEnd
 	}
 
 	var out strings.Builder

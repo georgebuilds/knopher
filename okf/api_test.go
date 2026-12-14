@@ -3,6 +3,7 @@ package okf
 import (
 	"context"
 	"errors"
+	"math"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -253,5 +254,70 @@ func TestResolveRefNeighborsAndSearchDocuments(t *testing.T) {
 	resp := search.Search(docs, "latency sla", search.Options{Limit: 5})
 	if len(resp.Hits) != 1 || resp.Hits[0].Path != "b/gamma.md" || resp.Hits[0].Source != 7 || resp.Hits[0].Line != 7 {
 		t.Fatalf("unexpected SearchDocuments + Search hit: %+v", resp.Hits)
+	}
+}
+
+func TestResolveRefAllowReservedFalseAndRefErrorNilSafety(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "index.md", "---\nokf_version: \"0.3\"\ntitle: Demo\n---\n")
+	writeFile(t, dir, "orders/index.md", "# Orders Section\n")
+	writeFile(t, dir, "concepts/orders.md", "---\ntype: Concept\ntitle: Orders Concept\n---\n")
+	writeFile(t, dir, "empty_dir/readme.txt", "plain")
+	writeFile(t, dir, "only_dir/index.md", "# Only Dir Index\n")
+
+	b, err := LoadContext(context.Background(), dir, LoadOptions{})
+	if err != nil {
+		t.Fatalf("LoadContext failed: %v", err)
+	}
+
+	// AllowReserved=false must NOT emit ErrDirNoIndex for a directory that has index.md
+	// and must fall through to bare-stem concept resolution when a concept shares the directory name.
+	doc, err := b.ResolveRef("orders", ResolveOptions{AllowReserved: false})
+	if err != nil || doc.Path != "concepts/orders.md" {
+		t.Fatalf("ResolveRef(orders, AllowReserved=false) = (%v, %v), want concepts/orders.md", doc, err)
+	}
+
+	// AllowReserved=false on a directory with no matching concept returns ErrRefNotFound (not ErrDirNoIndex).
+	if _, err := b.ResolveRef("only_dir", ResolveOptions{AllowReserved: false}); !errors.Is(err, ErrRefNotFound) {
+		t.Fatalf("ResolveRef(only_dir, AllowReserved=false) = %v, want ErrRefNotFound", err)
+	}
+	if _, err := b.ResolveRef("empty_dir", ResolveOptions{AllowReserved: false}); !errors.Is(err, ErrRefNotFound) {
+		t.Fatalf("ResolveRef(empty_dir, AllowReserved=false) = %v, want ErrRefNotFound", err)
+	}
+
+	// AllowReserved=true still resolves directory index and returns ErrDirNoIndex for empty_dir.
+	if d, err := b.ResolveRef("orders", ResolveOptions{AllowReserved: true}); err != nil || d.Path != "orders/index.md" {
+		t.Fatalf("ResolveRef(orders, AllowReserved=true) = (%v, %v), want orders/index.md", d, err)
+	}
+	if _, err := b.ResolveRef("empty_dir", ResolveOptions{AllowReserved: true}); !errors.Is(err, ErrDirNoIndex) {
+		t.Fatalf("ResolveRef(empty_dir, AllowReserved=true) = %v, want ErrDirNoIndex", err)
+	}
+
+	// RefError.Error must never panic when Err or receiver is nil.
+	if msg := (&RefError{Ref: "x"}).Error(); msg == "" {
+		t.Fatal("expected non-empty error string for RefError{Ref: \"x\"}")
+	}
+	if msg := (&RefError{}).Error(); msg == "" {
+		t.Fatal("expected non-empty error string for empty RefError")
+	}
+	var nilRefErr *RefError
+	if msg := nilRefErr.Error(); msg == "" {
+		t.Fatal("expected non-empty error string for nil *RefError")
+	}
+}
+
+func TestLoadOptionsMaxFileBytesMaxInt64(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "index.md", "---\nokf_version: \"0.3\"\ntitle: MaxInt64 Test\n---\n")
+	writeFile(t, dir, "note.md", "---\ntype: Note\ntitle: Note\n---\nBody.\n")
+
+	b, err := LoadContext(context.Background(), dir, LoadOptions{
+		MaxFileBytes: math.MaxInt64,
+	})
+	if err != nil {
+		t.Fatalf("LoadContext(MaxFileBytes: math.MaxInt64) failed: %v", err)
+	}
+	if _, ok := b.ConceptByPath["note.md"]; !ok {
+		t.Fatalf("expected note.md to load with MaxFileBytes=math.MaxInt64")
 	}
 }

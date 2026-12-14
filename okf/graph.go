@@ -28,6 +28,9 @@ type RefError struct {
 }
 
 func (e *RefError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
 	switch {
 	case errors.Is(e.Err, ErrRefAmbiguous):
 		return fmt.Sprintf("ambiguous reference %q; matching concepts: %s", e.Ref, strings.Join(e.Candidates, ", "))
@@ -36,6 +39,9 @@ func (e *RefError) Error() string {
 	default:
 		if strings.TrimSpace(e.Ref) == "" {
 			return "empty target reference"
+		}
+		if e.Err == nil {
+			return fmt.Sprintf("reference error: %s", e.Ref)
 		}
 		return fmt.Sprintf("%s: %s", e.Err.Error(), e.Ref)
 	}
@@ -670,7 +676,8 @@ func (b *Bundle) ResolveRef(rawRef string, opts ResolveOptions) (*Document, erro
 		}
 	}
 
-	// 3. ref + "/index.md" (when reserved documents are permitted).
+	// 3. ref + "/index.md" (when reserved documents are permitted),
+	// or a targeted directory-without-index error.
 	if opts.AllowReserved {
 		for _, c := range candidates {
 			if c == "." {
@@ -681,13 +688,11 @@ func (b *Bundle) ResolveRef(rawRef string, opts ResolveOptions) (*Document, erro
 				return doc, nil
 			}
 		}
-	}
-
-	// Check if rawRef names an existing directory without an index.md.
-	for _, c := range candidates {
-		dirPath := strings.TrimSuffix(c, "/")
-		if b.Dirs[dirPath] {
-			return nil, &RefError{Ref: rawRef, Dir: dirPath, Err: ErrDirNoIndex}
+		for _, c := range candidates {
+			dirPath := strings.TrimSuffix(c, "/")
+			if b.Dirs[dirPath] {
+				return nil, &RefError{Ref: rawRef, Dir: dirPath, Err: ErrDirNoIndex}
+			}
 		}
 	}
 

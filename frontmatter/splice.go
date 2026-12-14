@@ -430,6 +430,9 @@ func replaceEntryValue(src []byte, entry *MapEntry, quoted string) []byte {
 		if val == nil || val.startByte == val.endByte {
 			return spliceBytes(src, entry.colonEndByte, entry.colonEndByte, []byte(" "+quoted))
 		}
+		if val.startByte == entry.colonEndByte {
+			return spliceBytes(src, val.startByte, val.endByte, []byte(" "+quoted))
+		}
 		return spliceBytes(src, val.startByte, val.endByte, []byte(quoted))
 	}
 
@@ -445,18 +448,42 @@ func replaceEntryValue(src []byte, entry *MapEntry, quoted string) []byte {
 func insertIntoFlowMapping(src []byte, m *Node, rem []string, quoted string) []byte {
 	closePos := m.endByte - 1
 	frag := formatFlowPath(rem, quoted)
-	if len(m.Entries) == 0 {
-		wsStart := closePos
-		for wsStart > m.startByte+1 && (src[wsStart-1] == ' ' || src[wsStart-1] == '\t') {
-			wsStart--
-		}
-		return spliceBytes(src, wsStart, wsStart, []byte(frag))
-	}
 	wsStart := closePos
 	for wsStart > m.startByte+1 && (src[wsStart-1] == ' ' || src[wsStart-1] == '\t') {
 		wsStart--
 	}
+	if len(m.Entries) == 0 {
+		return spliceBytes(src, wsStart, wsStart, []byte(frag))
+	}
+	lastEnd := m.Entries[len(m.Entries)-1].endByte
+	if hasFlowTrailingComma(src, lastEnd, closePos) {
+		if wsStart > m.startByte+1 && src[wsStart-1] == ',' {
+			return spliceBytes(src, wsStart, wsStart, []byte(" "+frag))
+		}
+		return spliceBytes(src, wsStart, wsStart, []byte(frag))
+	}
 	return spliceBytes(src, wsStart, wsStart, []byte(", "+frag))
+}
+
+func hasFlowTrailingComma(src []byte, start, end int) bool {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(src) {
+		end = len(src)
+	}
+	for i := start; i < end; i++ {
+		if src[i] == '#' {
+			for i < end && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if src[i] == ',' {
+			return true
+		}
+	}
+	return false
 }
 
 func insertIntoBlockMapping(src []byte, doc Document, m *Node, parentEntry *MapEntry, rem []string, quoted, eol string) []byte {
