@@ -107,6 +107,46 @@ func (r *Result) HasFragment(frag string) bool {
 	return false
 }
 
+// LineText returns the 1-based line from src with any trailing '\r' stripped.
+// Returns "" if line is less than 1 or past the end of src.
+func LineText(src []byte, line int) string {
+	if line < 1 || len(src) == 0 {
+		return ""
+	}
+	cur := 1
+	pos := 0
+	for pos < len(src) {
+		nl := bytes.IndexByte(src[pos:], '\n')
+		var end, next int
+		if nl == -1 {
+			end = len(src)
+			next = len(src)
+		} else {
+			end = pos + nl
+			next = pos + nl + 1
+		}
+		if cur == line {
+			raw := src[pos:end]
+			if len(raw) > 0 && raw[len(raw)-1] == '\r' {
+				raw = raw[:len(raw)-1]
+			}
+			return string(raw)
+		}
+		pos = next
+		cur++
+	}
+	return ""
+}
+
+// SectionBody returns the raw Markdown section slice for heading h from src.
+// Returns "" if h's byte span is out of bounds for src.
+func SectionBody(src []byte, h Heading) string {
+	if h.StartByte < 0 || h.EndByte < h.StartByte || h.EndByte > len(src) {
+		return ""
+	}
+	return string(src[h.StartByte:h.EndByte])
+}
+
 type pendingRefLink struct {
 	label   string
 	text    string

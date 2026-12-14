@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/georgebuilds/knopher/internal/okf"
+	"github.com/georgebuilds/knopher/okf"
 )
 
 func makeRootSpec(t *testing.T, p, wd string) rootSpec {

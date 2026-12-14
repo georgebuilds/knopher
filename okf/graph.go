@@ -1,12 +1,87 @@
 package okf
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 )
+
+// Sentinel errors returned via *RefError from Bundle.ResolveRef.
+var (
+	ErrRefNotFound  = errors.New("reference not found")
+	ErrRefAmbiguous = errors.New("ambiguous reference")
+	ErrDirNoIndex   = errors.New("directory has no index.md")
+)
+
+// RefError describes why Bundle.ResolveRef could not resolve a reference.
+// Callers can match ErrRefNotFound, ErrRefAmbiguous, or ErrDirNoIndex with
+// errors.Is, or inspect Candidates and Dir with errors.As.
+type RefError struct {
+	Ref        string
+	Err        error
+	Candidates []string // Sorted canonical paths when Err == ErrRefAmbiguous.
+	Dir        string   // Bundle-relative directory path when Err == ErrDirNoIndex.
+}
+
+func (e *RefError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	switch {
+	case errors.Is(e.Err, ErrRefAmbiguous):
+		return fmt.Sprintf("ambiguous reference %q; matching concepts: %s", e.Ref, strings.Join(e.Candidates, ", "))
+	case errors.Is(e.Err, ErrDirNoIndex):
+		return fmt.Sprintf("directory %q has no index.md", e.Dir)
+	default:
+		if strings.TrimSpace(e.Ref) == "" {
+			return "empty target reference"
+		}
+		if e.Err == nil {
+			return fmt.Sprintf("reference error: %s", e.Ref)
+		}
+		return fmt.Sprintf("%s: %s", e.Err.Error(), e.Ref)
+	}
+}
+
+func (e *RefError) Unwrap() error { return e.Err }
+
+// ResolveOptions configures forgiving target resolution in Bundle.ResolveRef.
+type ResolveOptions struct {
+	// AllowReserved permits resolving non-concept bundle documents (index.md,
+	// log.md, other) and directory paths (dir -> dir/index.md). When false, only
+	// concepts resolve.
+	AllowReserved bool
+
+	// WorkDir optionally enables stripping b.RootDir from filesystem paths
+	// relative to WorkDir (or absolute paths) pointing inside the bundle.
+	WorkDir string
+}
+
+// Direction controls traversal direction in Bundle.Neighbors.
+type Direction string
+
+const (
+	DirectionBoth     Direction = "both"
+	DirectionOutbound Direction = "outbound"
+	DirectionInbound  Direction = "inbound"
+)
+
+// NeighborOptions configures multi-hop concept traversal in Bundle.Neighbors.
+type NeighborOptions struct {
+	Depth     int       // Maximum hop distance from startPath (0 returns only startPath).
+	Direction Direction // DirectionBoth (default when empty), DirectionOutbound, or DirectionInbound.
+	EdgeKinds []string  // Optional provenance kind filter; empty allows all edge kinds.
+}
+
+// Neighbor is a concept reached during Bundle.Neighbors traversal.
+type Neighbor struct {
+	Concept  *Concept
+	Distance int
+}
 
 type targetResolution struct {
 	external   bool
@@ -529,4 +604,235 @@ func (b *Bundle) FollowSuperseded(startPath string) (*Concept, []string, error) 
 		cur = next
 	}
 	return cur, chain, nil
+}
+
+// ResolveRef resolves a forgiving reference (canonical bundle-relative path,
+// optional filesystem path inside b.RootDir, extensionless path, directory
+// path when opts.AllowReserved is true, or unique bare concept filename stem)
+// to a Document in b.
+func (b *Bundle) ResolveRef(rawRef string, opts ResolveOptions) (*Document, error) {
+	s := strings.TrimSpace(rawRef)
+	if s == "" {
+		return nil, &RefError{Ref: rawRef, Err: ErrRefNotFound}
+	}
+	if b == nil {
+		return nil, &RefError{Ref: rawRef, Err: ErrRefNotFound}
+	}
+
+	var candidates []string
+	addCand := func(p string) {
+		p = strings.ReplaceAll(p, "\\", "/")
+		p = strings.TrimPrefix(p, "/")
+		c := path.Clean(p)
+		if c == ".." || strings.HasPrefix(c, "../") {
+			return
+		}
+		candidates = append(candidates, c)
+	}
+
+	if b.RootDir != "" {
+		if relFromFS, ok := stripBundleRootFromFSPath(b.RootDir, opts.WorkDir, s); ok {
+			addCand(relFromFS)
+		}
+	}
+	addCand(s)
+
+	lookup := func(rel string) (*Document, bool) {
+		if canon, isSym := b.SymlinkToCanonical[rel]; isSym {
+			rel = canon
+		}
+		doc, ok := b.DocByPath[rel]
+		if !ok {
+			return nil, false
+		}
+		if !opts.AllowReserved && doc.Kind != DocConcept {
+			return nil, false
+		}
+		return doc, true
+	}
+
+	// 1. Exact match.
+	for _, c := range candidates {
+		if c == "." {
+			if opts.AllowReserved {
+				if doc, ok := lookup("index.md"); ok {
+					return doc, nil
+				}
+			}
+			continue
+		}
+		if doc, ok := lookup(c); ok {
+			return doc, nil
+		}
+	}
+
+	// 2. ref + ".md".
+	for _, c := range candidates {
+		if c == "." || strings.HasSuffix(c, ".md") {
+			continue
+		}
+		if doc, ok := lookup(c + ".md"); ok {
+			return doc, nil
+		}
+	}
+
+	// 3. ref + "/index.md" (when reserved documents are permitted),
+	// or a targeted directory-without-index error.
+	if opts.AllowReserved {
+		for _, c := range candidates {
+			if c == "." {
+				continue
+			}
+			idxPath := strings.TrimSuffix(c, "/") + "/index.md"
+			if doc, ok := lookup(idxPath); ok {
+				return doc, nil
+			}
+		}
+		for _, c := range candidates {
+			dirPath := strings.TrimSuffix(c, "/")
+			if b.Dirs[dirPath] {
+				return nil, &RefError{Ref: rawRef, Dir: dirPath, Err: ErrDirNoIndex}
+			}
+		}
+	}
+
+	// 4. Unique bare filename stem over Concepts only (never matching index.md or log.md).
+	norm := strings.ReplaceAll(strings.TrimPrefix(s, "/"), "\\", "/")
+	if !strings.Contains(norm, "/") {
+		stem := strings.TrimSuffix(norm, ".md")
+		if stem != "" && stem != "index" && stem != "log" {
+			var matches []*Document
+			for _, c := range b.Concepts {
+				cStem := strings.TrimSuffix(path.Base(c.Path), ".md")
+				if cStem == stem {
+					if d, ok := b.DocByPath[c.Path]; ok {
+						matches = append(matches, d)
+					}
+				}
+			}
+			if len(matches) == 1 {
+				return matches[0], nil
+			}
+			if len(matches) > 1 {
+				paths := make([]string, len(matches))
+				for i, m := range matches {
+					paths[i] = m.Path
+				}
+				sort.Strings(paths)
+				return nil, &RefError{
+					Ref:        rawRef,
+					Err:        ErrRefAmbiguous,
+					Candidates: paths,
+				}
+			}
+		}
+	}
+
+	return nil, &RefError{Ref: rawRef, Err: ErrRefNotFound}
+}
+
+func stripBundleRootFromFSPath(rootDir, wd, rawRef string) (string, bool) {
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return "", false
+	}
+	if evalRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+		absRoot = evalRoot
+	}
+
+	var candidate string
+	if filepath.IsAbs(rawRef) {
+		candidate = filepath.Clean(rawRef)
+	} else if wd != "" {
+		candidate = filepath.Clean(filepath.Join(wd, rawRef))
+	} else {
+		return "", false
+	}
+	if evalCand, err := filepath.EvalSymlinks(candidate); err == nil {
+		candidate = evalCand
+	}
+
+	rel, err := filepath.Rel(absRoot, candidate)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+// Neighbors performs a deterministic breadth-first traversal of the concept
+// graph starting from canonical concept path startPath up to opts.Depth hops.
+// The returned slice begins with startPath at Distance 0, or is nil if
+// startPath is not a concept in b.
+func (b *Bundle) Neighbors(startPath string, opts NeighborOptions) []Neighbor {
+	if b == nil {
+		return nil
+	}
+	start, ok := b.ConceptByPath[startPath]
+	if !ok {
+		return nil
+	}
+
+	depth := opts.Depth
+	if depth < 0 {
+		depth = 0
+	}
+	dir := opts.Direction
+	if dir == "" {
+		dir = DirectionBoth
+	}
+
+	var kindSet map[string]bool
+	if len(opts.EdgeKinds) > 0 {
+		kindSet = make(map[string]bool, len(opts.EdgeKinds))
+		for _, k := range opts.EdgeKinds {
+			if t := strings.TrimSpace(k); t != "" {
+				kindSet[t] = true
+			}
+		}
+	}
+
+	type qItem struct {
+		path string
+		dist int
+	}
+	seen := map[string]bool{start.Path: true}
+	queue := []qItem{{path: start.Path, dist: 0}}
+	out := []Neighbor{{Concept: start, Distance: 0}}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.dist >= depth {
+			continue
+		}
+		adjSet := make(map[string]bool)
+		if dir == DirectionOutbound || dir == DirectionBoth {
+			for _, to := range b.UniqueOutboundConcepts(cur.path, kindSet) {
+				adjSet[to] = true
+			}
+		}
+		if dir == DirectionInbound || dir == DirectionBoth {
+			for _, from := range b.UniqueInboundConcepts(cur.path, kindSet) {
+				adjSet[from] = true
+			}
+		}
+		adj := make([]string, 0, len(adjSet))
+		for p := range adjSet {
+			adj = append(adj, p)
+		}
+		sort.Strings(adj)
+		for _, nPath := range adj {
+			if seen[nPath] {
+				continue
+			}
+			nc := b.ConceptByPath[nPath]
+			if nc == nil {
+				continue
+			}
+			seen[nPath] = true
+			out = append(out, Neighbor{Concept: nc, Distance: cur.dist + 1})
+			queue = append(queue, qItem{path: nPath, dist: cur.dist + 1})
+		}
+	}
+	return out
 }

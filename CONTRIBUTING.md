@@ -1,6 +1,6 @@
 # Contributing to Knopher
 
-Use Go 1.27.4 or newer. Run these checks from the repository root before submitting changes:
+Use Go 1.26.3 or newer (CI tests both Go 1.26.3 and 1.27.4). Run these checks from the repository root before submitting changes:
 
 ```sh
 go fmt ./...
@@ -21,7 +21,8 @@ CGO_ENABLED=0 go build ./cmd/knopher ./cmd/knp
 - Write hermetic tests using small, synthetic OKF bundles in `t.TempDir()` and injected clocks (`--as-of` / `cli.Env.Now`) rather than live personal vaults or wall-clock time.
 - Cover slash-separated bundle-relative paths, `knopher` vs `knp` invocation naming, JSON envelopes, stderr advisories, and exit codes (`0`, `1`, `2`) whenever CLI behavior changes.
 - Keep `stdout` strictly parseable for pipelines (`--json` must always emit valid JSON on `stdout`) and write human advisories and usage errors to `stderr`.
-- When adding or changing flags, commands, or output shapes, update `internal/cli` help text, [README.md](README.md), and [AGENTS.md](AGENTS.md) in the same change.
+- Keep `frontmatter`, `mdscan`, and `search` free of `os` imports, keep `okf` strictly read-only on disk, and never expose `internal/` types in exported signatures.
+- When adding or changing public Go APIs, flags, commands, or output shapes, update package doc comments, runnable `Example*` tests, `internal/cli` help text, [README.md](README.md), and [AGENTS.md](AGENTS.md) in the same change.
 - Keep local planning material in `.notes/` (untracked).
 
 ## Git worktrees

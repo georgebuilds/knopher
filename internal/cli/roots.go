@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/georgebuilds/knopher/internal/okf"
+	"github.com/georgebuilds/knopher/okf"
 )
 
 // rootSpec holds a validated, deduplicated bundle root for multi-root search.

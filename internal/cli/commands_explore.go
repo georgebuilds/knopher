@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/georgebuilds/knopher/internal/okf"
+	"github.com/georgebuilds/knopher/okf"
 )
 
 // --- list ---
@@ -592,54 +592,19 @@ func runNeighbors(cfg globalConfig, args []string, env Env) int {
 		return ExitFail
 	}
 
-	kindSet := makeKindSet(edgeKinds)
-
-	type qItem struct {
-		path string
-		dist int
-	}
-	seen := map[string]int{startDoc.Path: 0}
-	queue := []qItem{{path: startDoc.Path, dist: 0}}
-	order := []string{startDoc.Path}
-
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if cur.dist >= depth {
-			continue
-		}
-		adjSet := make(map[string]bool)
-		if direction == "outbound" || direction == "both" {
-			for _, to := range b.UniqueOutboundConcepts(cur.path, kindSet) {
-				adjSet[to] = true
-			}
-		}
-		if direction == "inbound" || direction == "both" {
-			for _, from := range b.UniqueInboundConcepts(cur.path, kindSet) {
-				adjSet[from] = true
-			}
-		}
-		adj := make([]string, 0, len(adjSet))
-		for p := range adjSet {
-			adj = append(adj, p)
-		}
-		sort.Strings(adj)
-		for _, n := range adj {
-			if _, ok := seen[n]; !ok {
-				seen[n] = cur.dist + 1
-				order = append(order, n)
-				queue = append(queue, qItem{path: n, dist: cur.dist + 1})
-			}
-		}
-	}
+	neighbors := b.Neighbors(startDoc.Path, okf.NeighborOptions{
+		Depth:     depth,
+		Direction: okf.Direction(direction),
+		EdgeKinds: edgeKinds,
+	})
 
 	if asJSON {
-		entries := make([]neighborEntryJSON, len(order))
-		for i, p := range order {
-			c := b.ConceptByPath[p]
+		entries := make([]neighborEntryJSON, len(neighbors))
+		for i, n := range neighbors {
+			c := n.Concept
 			entries[i] = neighborEntryJSON{
 				Path:     c.Path,
-				Distance: seen[p],
+				Distance: n.Distance,
 				Title:    c.DisplayTitle(),
 				Type:     c.Type,
 				Status:   c.Status,
@@ -654,17 +619,17 @@ func runNeighbors(cfg globalConfig, args []string, env Env) int {
 	}
 
 	if pathsOnly {
-		for _, p := range order {
-			fmt.Fprintln(env.Out, p)
+		for _, n := range neighbors {
+			fmt.Fprintln(env.Out, n.Concept.Path)
 		}
 		return ExitOK
 	}
 
-	for _, p := range order {
-		c := b.ConceptByPath[p]
+	for _, n := range neighbors {
+		c := n.Concept
 		marker := "*"
-		if seen[p] > 0 {
-			marker = fmt.Sprintf("%d", seen[p])
+		if n.Distance > 0 {
+			marker = fmt.Sprintf("%d", n.Distance)
 		}
 		fmt.Fprintf(env.Out, "[%s] %-44s %s\n", marker, c.Path, c.DisplayTitle())
 	}

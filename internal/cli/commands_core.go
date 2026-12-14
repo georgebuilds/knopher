@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,22 +10,48 @@ import (
 	"strings"
 	"time"
 
-	"github.com/georgebuilds/knopher/internal/mdscan"
-	"github.com/georgebuilds/knopher/internal/okf"
-	"github.com/georgebuilds/knopher/internal/search"
+	"github.com/georgebuilds/knopher/mdscan"
+	"github.com/georgebuilds/knopher/okf"
+	"github.com/georgebuilds/knopher/search"
 )
 
 // --- search ---
 
+type cliSearchHit struct {
+	Path         string  `json:"path"`
+	Title        string  `json:"title"`
+	Type         string  `json:"type"`
+	Status       string  `json:"status"`
+	Stale        bool    `json:"stale"`
+	TrustTier    string  `json:"trust_tier"`
+	SupersededBy string  `json:"superseded_by"`
+	Score        float64 `json:"score"`
+	Snippet      string  `json:"snippet"`
+}
+
+func toCLISearchHit(h search.Hit) cliSearchHit {
+	return cliSearchHit{
+		Path:         h.Path,
+		Title:        h.Title,
+		Type:         h.Type,
+		Status:       h.Status,
+		Stale:        h.Stale,
+		TrustTier:    h.TrustTier,
+		SupersededBy: h.SupersededBy,
+		Score:        h.Score,
+		Snippet:      h.Snippet,
+	}
+}
+
 type searchJSONEnvelope struct {
-	Query   string       `json:"query"`
-	Total   int          `json:"total"`
-	Results []search.Hit `json:"results"`
+	Query   string         `json:"query"`
+	Total   int            `json:"total"`
+	Results []cliSearchHit `json:"results"`
 }
 
 type multiRootHit struct {
 	Root string `json:"root"`
-	search.Hit
+	cliSearchHit
 }
 
 type multiRootSearchJSON struct {
@@ -51,30 +78,6 @@ func hasMisplacedRootFlag(args []string, valueFlags map[string]bool) bool {
 		}
 	}
 	return false
-}
-
-func appendSearchDocs(docs []search.Document, b *okf.Bundle, source int) []search.Document {
-	for _, c := range b.Concepts {
-		body := ""
-		if c.BodyStart < len(c.RawBytes) {
-			body = string(c.RawBytes[c.BodyStart:])
-		}
-		docs = append(docs, search.Document{
-			Source:       source,
-			Path:         c.Path,
-			Title:        c.DisplayTitle(),
-			Type:         c.Type,
-			Description:  c.Description,
-			Tags:         c.Tags,
-			Body:         body,
-			Status:       c.Status,
-			StatusKnown:  c.StatusKnown,
-			Stale:        c.Stale,
-			TrustTier:    c.TrustTier,
-			SupersededBy: c.SupersededBy,
-		})
-	}
-	return docs
 }
 
 func runSearch(cfg globalConfig, args []string, env Env) int {
@@ -153,14 +156,14 @@ func runSearch(cfg globalConfig, args []string, env Env) int {
 				fmt.Fprintf(env.Err, "%s: %v\n", cfg.prog, err)
 				return ExitUsage
 			}
-			docs = appendSearchDocs(docs, b, i)
+			docs = append(docs, b.SearchDocuments(i)...)
 		}
 	} else {
 		b, code := loadBundle(cfg, env)
 		if code != ExitOK {
 			return code
 		}
-		docs = appendSearchDocs(make([]search.Document, 0, len(b.Concepts)), b, 0)
+		docs = b.SearchDocuments(0)
 	}
 
 	resp := search.Search(docs, query, search.Options{
@@ -181,8 +184,8 @@ func runSearch(cfg globalConfig, args []string, env Env) int {
 			results := make([]multiRootHit, len(resp.Hits))
 			for i, h := range resp.Hits {
 				results[i] = multiRootHit{
-					Root: rootPaths[h.Source],
-					Hit:  h,
+					Root:         rootPaths[h.Source],
+					cliSearchHit: toCLISearchHit(h),
 				}
 			}
 			return writeJSON(env.Out, env.Err, cfg.prog, multiRootSearchJSON{
@@ -192,10 +195,14 @@ func runSearch(cfg globalConfig, args []string, env Env) int {
 				Results: results,
 			})
 		}
+		results := make([]cliSearchHit, len(resp.Hits))
+		for i, h := range resp.Hits {
+			results[i] = toCLISearchHit(h)
+		}
 		return writeJSON(env.Out, env.Err, cfg.prog, searchJSONEnvelope{
 			Query:   query,
 			Total:   resp.Total,
-			Results: resp.Hits,
+			Results: results,
 		})
 	}
 
@@ -723,11 +730,12 @@ func runValidate(cfg globalConfig, args []string, env Env) int {
 	pol.RequireFields = reqFields
 	pol.ForbidFields = forbidFields
 	pol.RequireHeadings = reqHeadings
+	var externalFiles []string
 	for _, f := range checkLinksFrom {
 		if !filepath.IsAbs(f) && cfg.wd != "" {
 			f = filepath.Join(cfg.wd, f)
 		}
-		pol.CheckLinksFrom = append(pol.CheckLinksFrom, f)
+		externalFiles = append(externalFiles, f)
 	}
 
 	b, code := loadBundleWithOpts(cfg, okf.LoadOptions{
@@ -736,6 +744,18 @@ func runValidate(cfg globalConfig, args []string, env Env) int {
 	}, env)
 	if code != ExitOK {
 		return code
+	}
+
+	if len(externalFiles) > 0 {
+		extDiags, err := okf.CheckExternalLinks(context.Background(), b, externalFiles)
+		if err != nil {
+			fmt.Fprintf(env.Err, "%s: %v\n", cfg.prog, err)
+			return ExitUsage
+		}
+		if len(extDiags) > 0 {
+			b.Diagnostics = append(b.Diagnostics, extDiags...)
+			okf.SortDiagnostics(b.Diagnostics)
+		}
 	}
 
 	errCount, warnCount := b.DiagnosticCounts()

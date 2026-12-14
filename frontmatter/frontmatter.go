@@ -57,6 +57,10 @@ type Node struct {
 	Col        int
 	Entries    []MapEntry
 	Items      []*Node
+
+	flow      bool
+	startByte int
+	endByte   int
 }
 
 // MapEntry is a single key-value pair in a mapping node.
@@ -65,6 +69,11 @@ type MapEntry struct {
 	KeyLine int
 	KeyCol  int
 	Value   *Node
+
+	flow         bool
+	colonEndByte int
+	keyLineNext  int
+	endByte      int
 }
 
 // Document holds the parsed frontmatter and body byte offset for a Markdown file.
@@ -74,6 +83,9 @@ type Document struct {
 	BodyStart      int
 	BodyStartLine  int
 	EndLine        int
+
+	closeLineStart int
+	eol            string
 }
 
 // ParseError is a line-anchored frontmatter parse error with a stable OKF rule code.
@@ -207,6 +219,54 @@ func (n *Node) AsItems() []*Node {
 	return []*Node{n}
 }
 
+// ToAny converts n into plain Go values (nil, string, bool, int64, float64,
+// []any, or map[string]any) suitable for generic inspection or JSON encoding.
+func (n *Node) ToAny() any {
+	if n == nil || n.Kind == KindNull {
+		return nil
+	}
+	switch n.Kind {
+	case KindScalar:
+		switch n.ScalarKind {
+		case ScalarNull:
+			return nil
+		case ScalarString:
+			return n.Value
+		case ScalarBool:
+			return n.BoolVal
+		case ScalarInt:
+			return n.IntVal
+		case ScalarFloat:
+			return n.FloatVal
+		default:
+			return nil
+		}
+	case KindSequence:
+		out := make([]any, len(n.Items))
+		for i, item := range n.Items {
+			out[i] = item.ToAny()
+		}
+		return out
+	case KindMapping:
+		return n.ToMap()
+	default:
+		return nil
+	}
+}
+
+// ToMap converts a mapping node into a map[string]any using ToAny for each
+// entry's value. Returns nil if n is nil or not a KindMapping.
+func (n *Node) ToMap() map[string]any {
+	if n == nil || n.Kind != KindMapping {
+		return nil
+	}
+	out := make(map[string]any, len(n.Entries))
+	for _, e := range n.Entries {
+		out[e.Key] = e.Value.ToAny()
+	}
+	return out
+}
+
 // Parse splits and parses an optional OKF v0.3 YAML 1.2 frontmatter block from src.
 func Parse(src []byte) (Document, error) {
 	if len(src) == 0 {
@@ -228,11 +288,17 @@ func Parse(src []byte) (Document, error) {
 		return Document{HasFrontmatter: false, BodyStart: 0, BodyStartLine: 1}, nil
 	}
 
+	eol := "\n"
+	if len(firstLine) > 0 && firstLine[len(firstLine)-1] == '\r' {
+		eol = "\r\n"
+	}
+
 	// Scan for closing `---` line.
 	pos := afterFirst
 	lineNum := 2
 	var lines []srcLine
 	foundClose := false
+	closeLineStart := 0
 	bodyStart := len(src)
 	endLine := 0
 
@@ -252,6 +318,7 @@ func Parse(src []byte) (Document, error) {
 		}
 		if isDelimiterLine(raw) {
 			foundClose = true
+			closeLineStart = pos
 			bodyStart = nextPos
 			endLine = lineNum
 			break
@@ -266,8 +333,11 @@ func Parse(src []byte) (Document, error) {
 		}
 		clean := stripCR(raw)
 		lines = append(lines, srcLine{
-			text: string(clean),
-			num:  lineNum,
+			text:  string(clean),
+			num:   lineNum,
+			start: pos,
+			end:   pos + len(clean),
+			next:  nextPos,
 		})
 		pos = nextPos
 		lineNum++
@@ -287,6 +357,8 @@ func Parse(src []byte) (Document, error) {
 		BodyStart:      bodyStart,
 		BodyStartLine:  endLine + 1,
 		EndLine:        endLine,
+		closeLineStart: closeLineStart,
+		eol:            eol,
 	}
 
 	p := &parser{lines: lines}
@@ -311,8 +383,11 @@ func isDelimiterLine(b []byte) bool {
 }
 
 type srcLine struct {
-	text string
-	num  int
+	text  string
+	num   int
+	start int
+	end   int
+	next  int
 }
 
 type parser struct {
@@ -529,9 +604,10 @@ func (p *parser) parseBlockMapping(minIndent int) (*Node, error) {
 	defer p.leaveDepth()
 
 	m := &Node{
-		Kind: KindMapping,
-		Line: p.lines[p.idx].num,
-		Col:  minIndent + 1,
+		Kind:      KindMapping,
+		Line:      p.lines[p.idx].num,
+		Col:       minIndent + 1,
+		startByte: p.lines[p.idx].start + minIndent,
 	}
 	seen := make(map[string]int)
 
@@ -567,17 +643,21 @@ func (p *parser) parseBlockMapping(minIndent int) (*Node, error) {
 			return nil, err
 		}
 
-		entry, err := p.parseMappingEntry(ln.num, indent, trimmed, seen)
+		entry, err := p.parseMappingEntry(ln, indent, trimmed, seen)
 		if err != nil {
 			return nil, err
 		}
 		m.Entries = append(m.Entries, entry)
 	}
 
+	if len(m.Entries) > 0 {
+		m.endByte = m.Entries[len(m.Entries)-1].endByte
+	}
 	return m, nil
 }
 
-func (p *parser) parseMappingEntry(lineNum, keyIndent int, content string, seen map[string]int) (MapEntry, error) {
+func (p *parser) parseMappingEntry(ln srcLine, keyIndent int, content string, seen map[string]int) (MapEntry, error) {
+	lineNum := ln.num
 	rawKey, rest, restOffset, ok := splitMappingLine(content)
 	if !ok {
 		return MapEntry{}, &ParseError{
@@ -610,46 +690,78 @@ func (p *parser) parseMappingEntry(lineNum, keyIndent int, content string, seen 
 	}
 	seen[key] = lineNum
 
+	colonEndByte := ln.start + keyIndent + restOffset
 	valCol := keyIndent + restOffset + 1
-	val, err := p.parseValueAfterKey(lineNum, keyIndent, valCol, rest)
+	val, err := p.parseValueAfterKey(ln, keyIndent, valCol, colonEndByte, rest)
 	if err != nil {
 		return MapEntry{}, err
 	}
 
+	entryEnd := colonEndByte
+	if val != nil && val.endByte > entryEnd {
+		entryEnd = val.endByte
+	}
+
 	return MapEntry{
-		Key:     key,
-		KeyLine: lineNum,
-		KeyCol:  keyIndent + 1,
-		Value:   val,
+		Key:          key,
+		KeyLine:      lineNum,
+		KeyCol:       keyIndent + 1,
+		Value:        val,
+		colonEndByte: colonEndByte,
+		keyLineNext:  ln.next,
+		endByte:      entryEnd,
 	}, nil
 }
 
-func (p *parser) parseValueAfterKey(lineNum, keyIndent, valCol int, rest string) (*Node, error) {
+func (p *parser) parseValueAfterKey(ln srcLine, keyIndent, valCol, colonEndByte int, rest string) (*Node, error) {
+	lineNum := ln.num
 	trimmed := strings.TrimLeft(rest, " \t")
 	valCol += len(rest) - len(trimmed)
 
 	// Consume the current line unless a flow parser reads from it.
 	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 		p.idx++
-		return p.parseNestedBlockValue(keyIndent, lineNum, valCol, true)
+		val, err := p.parseNestedBlockValue(keyIndent, lineNum, valCol, true)
+		if err != nil {
+			return nil, err
+		}
+		if val.Kind == KindNull && val.startByte == 0 && val.endByte == 0 {
+			val.startByte = colonEndByte
+			val.endByte = colonEndByte
+		}
+		return val, nil
 	}
 
 	if err := checkUnsupportedLinePrefix(trimmed, lineNum, valCol); err != nil {
 		return nil, err
 	}
 
+	valStart := ln.start + valCol - 1
 	switch trimmed[0] {
 	case '|', '>':
 		p.idx++
-		return p.parseBlockScalar(trimmed, keyIndent, lineNum, valCol)
+		return p.parseBlockScalar(trimmed, keyIndent, lineNum, valCol, valStart, ln.end)
 	case '{', '[':
 		return p.parseFlowFromOffset(lineNum, valCol-1)
 	case '"', '\'':
 		p.idx++
-		return parseQuotedLineScalar(trimmed, lineNum, valCol)
+		val, consumed, err := parseQuotedLineScalarSpan(trimmed, lineNum, valCol)
+		if err != nil {
+			return nil, err
+		}
+		val.startByte = valStart
+		val.endByte = valStart + consumed
+		return val, nil
 	default:
 		p.idx++
-		return parsePlainScalar(stripTrailingComment(trimmed), lineNum, valCol)
+		plain := stripTrailingComment(trimmed)
+		val, err := parsePlainScalar(plain, lineNum, valCol)
+		if err != nil {
+			return nil, err
+		}
+		val.startByte = valStart
+		val.endByte = valStart + len(plain)
+		return val, nil
 	}
 }
 
@@ -692,7 +804,13 @@ func (p *parser) parseNestedBlockValue(parentIndent, keyLine, keyCol int, allowS
 	}
 	if strings.HasPrefix(trimmed, "\"") || strings.HasPrefix(trimmed, "'") {
 		p.idx++
-		return parseQuotedLineScalar(trimmed, next.num, nextIndent+1)
+		val, consumed, err := parseQuotedLineScalarSpan(trimmed, next.num, nextIndent+1)
+		if err != nil {
+			return nil, err
+		}
+		val.startByte = next.start + nextIndent
+		val.endByte = val.startByte + consumed
+		return val, nil
 	}
 	// Multi-line or indented plain scalar value.
 	return p.parseIndentedPlainScalar(nextIndent)
@@ -700,6 +818,7 @@ func (p *parser) parseNestedBlockValue(parentIndent, keyLine, keyCol int, allowS
 
 func (p *parser) parseIndentedPlainScalar(minIndent int) (*Node, error) {
 	start := p.lines[p.idx]
+	lastEnd := start.start + minIndent
 	var parts []string
 	for p.idx < len(p.lines) {
 		ln := p.lines[p.idx]
@@ -719,9 +838,16 @@ func (p *parser) parseIndentedPlainScalar(minIndent int) (*Node, error) {
 			break
 		}
 		parts = append(parts, t)
+		lastEnd = ln.start + indent + len(t)
 		p.idx++
 	}
-	return parsePlainScalar(strings.Join(parts, " "), start.num, minIndent+1)
+	val, err := parsePlainScalar(strings.Join(parts, " "), start.num, minIndent+1)
+	if err != nil {
+		return nil, err
+	}
+	val.startByte = start.start + minIndent
+	val.endByte = lastEnd
+	return val, nil
 }
 
 func (p *parser) parseBlockSequence(seqIndent int) (*Node, error) {
@@ -731,10 +857,12 @@ func (p *parser) parseBlockSequence(seqIndent int) (*Node, error) {
 	defer p.leaveDepth()
 
 	seq := &Node{
-		Kind: KindSequence,
-		Line: p.lines[p.idx].num,
-		Col:  seqIndent + 1,
+		Kind:      KindSequence,
+		Line:      p.lines[p.idx].num,
+		Col:       seqIndent + 1,
+		startByte: p.lines[p.idx].start + seqIndent,
 	}
+	lastSeqEnd := seq.startByte
 
 	for {
 		if err := p.skipIgnorable(); err != nil {
@@ -787,6 +915,11 @@ func (p *parser) parseBlockSequence(seqIndent int) (*Node, error) {
 			if err != nil {
 				return nil, err
 			}
+			if item.endByte > lastSeqEnd {
+				lastSeqEnd = item.endByte
+			} else if ln.end > lastSeqEnd {
+				lastSeqEnd = ln.end
+			}
 			seq.Items = append(seq.Items, item)
 			continue
 		}
@@ -795,51 +928,48 @@ func (p *parser) parseBlockSequence(seqIndent int) (*Node, error) {
 			return nil, err
 		}
 
+		var item *Node
 		switch {
 		case rest[0] == '|' || rest[0] == '>':
 			p.idx++
-			item, err := p.parseBlockScalar(rest, seqIndent, ln.num, contentIndent+1)
-			if err != nil {
-				return nil, err
-			}
-			seq.Items = append(seq.Items, item)
+			item, err = p.parseBlockScalar(rest, seqIndent, ln.num, contentIndent+1, ln.start+contentIndent, ln.end)
 		case rest[0] == '{' || rest[0] == '[':
-			item, err := p.parseFlowFromOffset(ln.num, contentIndent)
-			if err != nil {
-				return nil, err
-			}
-			seq.Items = append(seq.Items, item)
+			item, err = p.parseFlowFromOffset(ln.num, contentIndent)
 		case isSeqIndicator(rest):
-			item, err := p.parseInlineSequenceItem(ln.num, contentIndent, rest)
-			if err != nil {
-				return nil, err
-			}
-			seq.Items = append(seq.Items, item)
+			item, err = p.parseInlineSequenceItem(ln.num, contentIndent, rest)
 		default:
 			if _, _, _, ok := splitMappingLine(rest); ok {
-				item, err := p.parseCompactBlockMapping(ln.num, contentIndent, rest)
-				if err != nil {
-					return nil, err
-				}
-				seq.Items = append(seq.Items, item)
+				item, err = p.parseCompactBlockMapping(ln, contentIndent, rest)
 			} else if rest[0] == '"' || rest[0] == '\'' {
 				p.idx++
-				item, err := parseQuotedLineScalar(rest, ln.num, contentIndent+1)
-				if err != nil {
-					return nil, err
+				var consumed int
+				item, consumed, err = parseQuotedLineScalarSpan(rest, ln.num, contentIndent+1)
+				if err == nil {
+					item.startByte = ln.start + contentIndent
+					item.endByte = item.startByte + consumed
 				}
-				seq.Items = append(seq.Items, item)
 			} else {
 				p.idx++
-				item, err := parsePlainScalar(stripTrailingComment(rest), ln.num, contentIndent+1)
-				if err != nil {
-					return nil, err
+				plain := stripTrailingComment(rest)
+				item, err = parsePlainScalar(plain, ln.num, contentIndent+1)
+				if err == nil {
+					item.startByte = ln.start + contentIndent
+					item.endByte = item.startByte + len(plain)
 				}
-				seq.Items = append(seq.Items, item)
 			}
 		}
+		if err != nil {
+			return nil, err
+		}
+		if item.endByte > lastSeqEnd {
+			lastSeqEnd = item.endByte
+		} else if ln.end > lastSeqEnd {
+			lastSeqEnd = ln.end
+		}
+		seq.Items = append(seq.Items, item)
 	}
 
+	seq.endByte = lastSeqEnd
 	return seq, nil
 }
 
@@ -854,20 +984,22 @@ func (p *parser) parseInlineSequenceItem(lineNum, contentIndent int, rest string
 	return node, err
 }
 
-func (p *parser) parseCompactBlockMapping(lineNum, contentIndent int, firstContent string) (*Node, error) {
+func (p *parser) parseCompactBlockMapping(firstLn srcLine, contentIndent int, firstContent string) (*Node, error) {
+	lineNum := firstLn.num
 	if err := p.enterDepth(lineNum, contentIndent+1); err != nil {
 		return nil, err
 	}
 	defer p.leaveDepth()
 
 	m := &Node{
-		Kind: KindMapping,
-		Line: lineNum,
-		Col:  contentIndent + 1,
+		Kind:      KindMapping,
+		Line:      lineNum,
+		Col:       contentIndent + 1,
+		startByte: firstLn.start + contentIndent,
 	}
 	seen := make(map[string]int)
 
-	firstEntry, err := p.parseMappingEntry(lineNum, contentIndent, firstContent, seen)
+	firstEntry, err := p.parseMappingEntry(firstLn, contentIndent, firstContent, seen)
 	if err != nil {
 		return nil, err
 	}
@@ -903,17 +1035,20 @@ func (p *parser) parseCompactBlockMapping(lineNum, contentIndent int, firstConte
 		if err := checkUnsupportedLinePrefix(trimmed, ln.num, indent+1); err != nil {
 			return nil, err
 		}
-		entry, err := p.parseMappingEntry(ln.num, indent, trimmed, seen)
+		entry, err := p.parseMappingEntry(ln, indent, trimmed, seen)
 		if err != nil {
 			return nil, err
 		}
 		m.Entries = append(m.Entries, entry)
 	}
 
+	if len(m.Entries) > 0 {
+		m.endByte = m.Entries[len(m.Entries)-1].endByte
+	}
 	return m, nil
 }
 
-func (p *parser) parseBlockScalar(header string, parentIndent, lineNum, col int) (*Node, error) {
+func (p *parser) parseBlockScalar(header string, parentIndent, lineNum, col, startByte, headerEnd int) (*Node, error) {
 	style := header[0] // '|' or '>'
 	chomp := byte(' ') // default clip; '-' strip; '+' keep
 	explicitIndent := 0
@@ -972,9 +1107,11 @@ func (p *parser) parseBlockScalar(header string, parentIndent, lineNum, col int)
 	type rawBlockLine struct {
 		text  string
 		blank bool
+		end   int
 	}
 	var collected []rawBlockLine
 	maxBlankSpaces := 0
+	endByte := headerEnd
 
 	for p.idx < len(p.lines) {
 		ln := p.lines[p.idx]
@@ -987,7 +1124,7 @@ func (p *parser) parseBlockScalar(header string, parentIndent, lineNum, col int)
 			if blockIndent == -1 && spaces > maxBlankSpaces {
 				maxBlankSpaces = spaces
 			}
-			collected = append(collected, rawBlockLine{text: ln.text, blank: true})
+			collected = append(collected, rawBlockLine{text: ln.text, blank: true, end: ln.end})
 			p.idx++
 			continue
 		}
@@ -1009,15 +1146,23 @@ func (p *parser) parseBlockScalar(header string, parentIndent, lineNum, col int)
 			break
 		}
 
-		collected = append(collected, rawBlockLine{text: ln.text[blockIndent:], blank: false})
+		collected = append(collected, rawBlockLine{text: ln.text[blockIndent:], blank: false, end: ln.end})
+		endByte = ln.end
 		p.idx++
 	}
 
 	// Count trailing blank lines.
 	trailingBlanks := 0
+	lastTrailingBlankEnd := 0
 	for len(collected) > 0 && collected[len(collected)-1].blank {
+		if trailingBlanks == 0 {
+			lastTrailingBlankEnd = collected[len(collected)-1].end
+		}
 		trailingBlanks++
 		collected = collected[:len(collected)-1]
+	}
+	if chomp == '+' && trailingBlanks > 0 && lastTrailingBlankEnd > endByte {
+		endByte = lastTrailingBlankEnd
 	}
 
 	var out strings.Builder
@@ -1090,6 +1235,8 @@ func (p *parser) parseBlockScalar(header string, parentIndent, lineNum, col int)
 		Quoted:     true,
 		Line:       lineNum,
 		Col:        col,
+		startByte:  startByte,
+		endByte:    endByte,
 	}, nil
 }
 
@@ -1130,6 +1277,13 @@ type flowParser struct {
 	line  int
 	col   int
 	depth int
+}
+
+func (fp *flowParser) byteOffset() int {
+	if fp.line < len(fp.p.lines) {
+		return fp.p.lines[fp.line].start + fp.col
+	}
+	return 0
 }
 
 func (fp *flowParser) eof() bool {
@@ -1214,9 +1368,11 @@ func (fp *flowParser) parseFlowSeq() (*Node, error) {
 	defer func() { fp.depth-- }()
 
 	seq := &Node{
-		Kind: KindSequence,
-		Line: fp.lineNum(),
-		Col:  fp.col + 1,
+		Kind:      KindSequence,
+		Line:      fp.lineNum(),
+		Col:       fp.col + 1,
+		flow:      true,
+		startByte: fp.byteOffset(),
 	}
 	fp.col++ // consume '['
 
@@ -1228,6 +1384,7 @@ func (fp *flowParser) parseFlowSeq() (*Node, error) {
 		ch, _ := fp.peek()
 		if ch == ']' {
 			fp.col++
+			seq.endByte = fp.byteOffset()
 			return seq, nil
 		}
 
@@ -1248,6 +1405,7 @@ func (fp *flowParser) parseFlowSeq() (*Node, error) {
 		}
 		if ch == ']' {
 			fp.col++
+			seq.endByte = fp.byteOffset()
 			return seq, nil
 		}
 		return nil, &ParseError{
@@ -1267,9 +1425,11 @@ func (fp *flowParser) parseFlowMap() (*Node, error) {
 	defer func() { fp.depth-- }()
 
 	m := &Node{
-		Kind: KindMapping,
-		Line: fp.lineNum(),
-		Col:  fp.col + 1,
+		Kind:      KindMapping,
+		Line:      fp.lineNum(),
+		Col:       fp.col + 1,
+		flow:      true,
+		startByte: fp.byteOffset(),
 	}
 	seen := make(map[string]int)
 	fp.col++ // consume '{'
@@ -1282,6 +1442,7 @@ func (fp *flowParser) parseFlowMap() (*Node, error) {
 		ch, _ := fp.peek()
 		if ch == '}' {
 			fp.col++
+			m.endByte = fp.byteOffset()
 			return m, nil
 		}
 
@@ -1339,6 +1500,7 @@ func (fp *flowParser) parseFlowMap() (*Node, error) {
 			}
 		}
 		fp.col++ // consume ':'
+		colonEnd := fp.byteOffset()
 
 		fp.skipWS()
 		if fp.eof() {
@@ -1347,7 +1509,15 @@ func (fp *flowParser) parseFlowMap() (*Node, error) {
 		ch, _ = fp.peek()
 		var val *Node
 		if ch == ',' || ch == '}' {
-			val = &Node{Kind: KindNull, ScalarKind: ScalarNull, Line: fp.lineNum(), Col: fp.col + 1}
+			pos := fp.byteOffset()
+			val = &Node{
+				Kind:       KindNull,
+				ScalarKind: ScalarNull,
+				Line:       fp.lineNum(),
+				Col:        fp.col + 1,
+				startByte:  pos,
+				endByte:    pos,
+			}
 		} else {
 			val, err = fp.parseValue()
 			if err != nil {
@@ -1356,10 +1526,13 @@ func (fp *flowParser) parseFlowMap() (*Node, error) {
 		}
 
 		m.Entries = append(m.Entries, MapEntry{
-			Key:     key,
-			KeyLine: keyLine,
-			KeyCol:  keyCol,
-			Value:   val,
+			Key:          key,
+			KeyLine:      keyLine,
+			KeyCol:       keyCol,
+			Value:        val,
+			flow:         true,
+			colonEndByte: colonEnd,
+			endByte:      val.endByte,
 		})
 
 		fp.skipWS()
@@ -1373,6 +1546,7 @@ func (fp *flowParser) parseFlowMap() (*Node, error) {
 		}
 		if ch == '}' {
 			fp.col++
+			m.endByte = fp.byteOffset()
 			return m, nil
 		}
 		return nil, &ParseError{
@@ -1387,6 +1561,7 @@ func (fp *flowParser) parseFlowMap() (*Node, error) {
 func (fp *flowParser) parseDoubleQuoted() (*Node, error) {
 	startLine := fp.lineNum()
 	startCol := fp.col + 1
+	startByte := fp.byteOffset()
 	txt := fp.p.lines[fp.line].text
 	val, consumed, err := decodeDoubleQuoted(txt[fp.col:], startLine, startCol)
 	if err != nil {
@@ -1400,12 +1575,15 @@ func (fp *flowParser) parseDoubleQuoted() (*Node, error) {
 		Quoted:     true,
 		Line:       startLine,
 		Col:        startCol,
+		startByte:  startByte,
+		endByte:    fp.byteOffset(),
 	}, nil
 }
 
 func (fp *flowParser) parseSingleQuoted() (*Node, error) {
 	startLine := fp.lineNum()
 	startCol := fp.col + 1
+	startByte := fp.byteOffset()
 	txt := fp.p.lines[fp.line].text
 	val, consumed, err := decodeSingleQuoted(txt[fp.col:], startLine, startCol)
 	if err != nil {
@@ -1419,12 +1597,15 @@ func (fp *flowParser) parseSingleQuoted() (*Node, error) {
 		Quoted:     true,
 		Line:       startLine,
 		Col:        startCol,
+		startByte:  startByte,
+		endByte:    fp.byteOffset(),
 	}, nil
 }
 
 func (fp *flowParser) parseFlowPlainScalar(isKey bool) (*Node, error) {
 	startLine := fp.lineNum()
 	startCol := fp.col + 1
+	lineStart := fp.p.lines[fp.line].start
 	txt := fp.p.lines[fp.line].text
 	start := fp.col
 	for fp.col < len(txt) {
@@ -1443,7 +1624,10 @@ func (fp *flowParser) parseFlowPlainScalar(isKey bool) (*Node, error) {
 		}
 		fp.col++
 	}
-	raw := strings.TrimSpace(txt[start:fp.col])
+	seg := txt[start:fp.col]
+	trimmedLeft := strings.TrimLeft(seg, " \t")
+	lead := len(seg) - len(trimmedLeft)
+	raw := strings.TrimRight(trimmedLeft, " \t")
 	if raw == "" {
 		return nil, &ParseError{
 			Code:    CodeSyntaxError,
@@ -1452,7 +1636,13 @@ func (fp *flowParser) parseFlowPlainScalar(isKey bool) (*Node, error) {
 			Message: "empty flow scalar",
 		}
 	}
-	return parsePlainScalar(raw, startLine, startCol)
+	node, err := parsePlainScalar(raw, startLine, startCol)
+	if err != nil {
+		return nil, err
+	}
+	node.startByte = lineStart + start + lead
+	node.endByte = node.startByte + len(raw)
+	return node, nil
 }
 
 // --- Mapping line and scalar helpers ---
@@ -1521,7 +1711,7 @@ func parseMappingKey(raw string, line, col int) (string, bool, error) {
 	return raw, false, nil
 }
 
-func parseQuotedLineScalar(s string, line, col int) (*Node, error) {
+func parseQuotedLineScalarSpan(s string, line, col int) (*Node, int, error) {
 	var (
 		val      string
 		consumed int
@@ -1533,11 +1723,11 @@ func parseQuotedLineScalar(s string, line, col int) (*Node, error) {
 		val, consumed, err = decodeSingleQuoted(s, line, col)
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	rem := strings.TrimLeft(s[consumed:], " \t")
 	if rem != "" && !strings.HasPrefix(rem, "#") {
-		return nil, &ParseError{
+		return nil, 0, &ParseError{
 			Code:    CodeSyntaxError,
 			Line:    line,
 			Col:     col + consumed,
@@ -1551,7 +1741,7 @@ func parseQuotedLineScalar(s string, line, col int) (*Node, error) {
 		Quoted:     true,
 		Line:       line,
 		Col:        col,
-	}, nil
+	}, consumed, nil
 }
 
 func decodeDoubleQuoted(s string, line, col int) (string, int, error) {
