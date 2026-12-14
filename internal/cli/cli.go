@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/georgebuilds/knopher/internal/frontmatter"
-	"github.com/georgebuilds/knopher/internal/okf"
+	"github.com/georgebuilds/knopher/frontmatter"
+	"github.com/georgebuilds/knopher/okf"
 )
 
 // Version is the CLI version string (overrideable via ldflags).

@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/georgebuilds/knopher/internal/frontmatter"
-	"github.com/georgebuilds/knopher/internal/mdscan"
+	"github.com/georgebuilds/knopher/frontmatter"
+	"github.com/georgebuilds/knopher/mdscan"
 )
 
 // LoadOptions configures bundle loading and optional policy evaluation.

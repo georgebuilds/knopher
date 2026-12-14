@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/georgebuilds/knopher/internal/mdscan"
-	"github.com/georgebuilds/knopher/internal/okf"
-	"github.com/georgebuilds/knopher/internal/search"
+	"github.com/georgebuilds/knopher/mdscan"
+	"github.com/georgebuilds/knopher/okf"
+	"github.com/georgebuilds/knopher/search"
 )
 
 // --- search ---

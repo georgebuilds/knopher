@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/georgebuilds/knopher/internal/frontmatter"
-	"github.com/georgebuilds/knopher/internal/mdscan"
+	"github.com/georgebuilds/knopher/frontmatter"
+	"github.com/georgebuilds/knopher/mdscan"
 )
 
 // Severity represents a validation diagnostic severity level.

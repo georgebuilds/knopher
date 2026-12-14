@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/georgebuilds/knopher/internal/okf"
+	"github.com/georgebuilds/knopher/okf"
 )
 
 // --- list ---

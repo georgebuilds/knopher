@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/georgebuilds/knopher/internal/frontmatter"
-	"github.com/georgebuilds/knopher/internal/mdscan"
+	"github.com/georgebuilds/knopher/frontmatter"
+	"github.com/georgebuilds/knopher/mdscan"
 )
 
 // Policy defines opt-in, repo-agnostic editorial validation rules.
