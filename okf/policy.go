@@ -1,6 +1,7 @@
 package okf
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"os"
@@ -15,8 +16,9 @@ import (
 
 // Policy defines opt-in, repo-agnostic editorial validation rules.
 // Rules may come from `x-knopher:` in bundle-root index.md (unless NoPolicy is set)
-// and/or explicit CLI flags. External link files (CheckLinksFrom) are strictly CLI-only
-// and are NEVER read from bundle frontmatter.
+// and/or explicit caller options. External Markdown link checks stay strictly
+// outside Policy via CheckExternalLinks so untrusted bundles can never trigger
+// reads outside the bundle root.
 type Policy struct {
 	RequireVersion         string
 	RequireRootFields      []string
@@ -29,9 +31,6 @@ type Policy struct {
 	WarnNonConcepts        bool
 	FailOnUnresolved       bool
 	CheckStale             bool
-
-	// CLI-only: never parsed from bundle-root x-knopher frontmatter.
-	CheckLinksFrom []string
 }
 
 var (
@@ -47,7 +46,6 @@ var (
 )
 
 // ParsePolicyFromRootIndex reads optional `x-knopher:` policy metadata from bundle-root index.md.
-// Security boundary: CheckLinksFrom is intentionally ignored here and remains CLI-only.
 func ParsePolicyFromRootIndex(root *frontmatter.Node) Policy {
 	var p Policy
 	if root == nil || root.Kind != frontmatter.KindMapping {
@@ -113,8 +111,6 @@ func MergePolicy(base, overlay Policy) Policy {
 	if overlay.CheckStale {
 		out.CheckStale = true
 	}
-	// CheckLinksFrom is strictly CLI-only.
-	out.CheckLinksFrom = appendUniqueStrings(nil, overlay.CheckLinksFrom)
 	return out
 }
 
@@ -414,17 +410,33 @@ func (b *Bundle) applyPolicy() {
 			}
 		}
 	}
-
-	// 9. --check-links-from FILE (strictly CLI-only): validate relative links & anchors in external Markdown files.
-	if len(p.CheckLinksFrom) > 0 {
-		b.Diagnostics = append(b.Diagnostics, CheckExternalLinks(b, p.CheckLinksFrom)...)
-	}
 }
 
-// CheckExternalLinks validates relative links and #fragments inside Markdown files
-// located outside (or beside) the bundle (e.g. a repository's AGENTS.md), verifying
-// exact filename case via os.ReadDir so macOS APFS and Linux behave identically.
-func CheckExternalLinks(b *Bundle, files []string) []Diagnostic {
+func readOSFileBounded(absPath string, maxBytes int64) ([]byte, bool, error) {
+	f, err := os.Open(absPath)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	return readBounded(f, maxBytes)
+}
+
+// CheckExternalLinks validates relative links and #fragments inside host-supplied
+// Markdown files located outside (or beside) the bundle (for example a repository's
+// AGENTS.md), verifying exact filename case via os.ReadDir so macOS APFS and Linux
+// behave identically. Cancellation returns ctx.Err(); per-file read and link issues
+// are returned as sorted Diagnostics.
+func CheckExternalLinks(ctx context.Context, b *Bundle, files []string) ([]Diagnostic, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if b == nil || len(files) == 0 {
+		return nil, nil
+	}
+
 	absRoot, err := filepath.Abs(b.RootDir)
 	if err != nil {
 		absRoot = b.RootDir
@@ -437,6 +449,9 @@ func CheckExternalLinks(b *Bundle, files []string) []Diagnostic {
 	extScanCache := make(map[string]mdscan.Result)
 
 	for _, fileArg := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		absFile, err := filepath.Abs(fileArg)
 		if err != nil {
 			diags = append(diags, Diagnostic{
@@ -447,7 +462,17 @@ func CheckExternalLinks(b *Bundle, files []string) []Diagnostic {
 			})
 			continue
 		}
-		raw, err := os.ReadFile(absFile)
+		raw, tooLarge, err := readOSFileBounded(absFile, DefaultMaxFileBytes)
+		if tooLarge {
+			diags = append(diags, Diagnostic{
+				Code:     CodeFileTooLarge,
+				Severity: SeverityError,
+				Path:     filepath.ToSlash(fileArg),
+				Line:     1,
+				Message:  fmt.Sprintf("external markdown file exceeds maximum size limit of %d bytes", DefaultMaxFileBytes),
+			})
+			continue
+		}
 		if err != nil {
 			diags = append(diags, Diagnostic{
 				Code:     CodePolicyExternalBrokenLink,
@@ -576,9 +601,22 @@ func CheckExternalLinks(b *Bundle, files []string) []Diagnostic {
 
 			// External .md target outside the bundle: scan and cache its anchors.
 			if strings.HasSuffix(strings.ToLower(targetPath), ".md") {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				targetScan, cached := extScanCache[targetPath]
 				if !cached {
-					tRaw, err := os.ReadFile(targetPath)
+					tRaw, tTooLarge, err := readOSFileBounded(targetPath, DefaultMaxFileBytes)
+					if tTooLarge {
+						diags = append(diags, Diagnostic{
+							Code:     CodeFileTooLarge,
+							Severity: SeverityError,
+							Path:     label,
+							Line:     lnk.Line,
+							Message:  fmt.Sprintf("link target %s exceeds maximum size limit of %d bytes", lnk.Target, DefaultMaxFileBytes),
+						})
+						continue
+					}
 					if err != nil {
 						diags = append(diags, Diagnostic{
 							Code:     CodePolicyExternalBrokenLink,
@@ -609,7 +647,8 @@ func CheckExternalLinks(b *Bundle, files []string) []Diagnostic {
 			}
 		}
 	}
-	return diags
+	SortDiagnostics(diags)
+	return diags, nil
 }
 
 func unescapeFragment(frag string) string {

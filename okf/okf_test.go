@@ -1,6 +1,7 @@
 package okf
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -484,21 +485,18 @@ generated: { by: "bad actor", at: "2026-06-01" }
 		t.Errorf("x-knopher check_links_from must be ignored for security")
 	}
 
-	// 2. CLI-supplied CheckLinksFrom validates AGENTS.md case-sensitively!
+	// 2. Host-supplied CheckExternalLinks validates AGENTS.md case-sensitively!
 	agentsPath := filepath.Join(parent, "AGENTS.md")
-	bExt, err := Load(wiki, LoadOptions{
-		AsOf:   time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC),
-		Policy: Policy{CheckLinksFrom: []string{agentsPath}},
-	})
+	extDiags, err := CheckExternalLinks(context.Background(), b, []string{agentsPath})
 	if err != nil {
-		t.Fatalf("Load with CheckLinksFrom failed: %v", err)
+		t.Fatalf("CheckExternalLinks failed: %v", err)
 	}
 	agentsSlash := filepath.ToSlash(agentsPath)
-	if !hasDiag(bExt.Diagnostics, CodePolicyExternalBrokenLink, SeverityError, agentsSlash) {
-		t.Errorf("expected case-sensitive broken link on AGENTS.md -> SETUP.md; got %#v", bExt.Diagnostics)
+	if !hasDiag(extDiags, CodePolicyExternalBrokenLink, SeverityError, agentsSlash) {
+		t.Errorf("expected case-sensitive broken link on AGENTS.md -> SETUP.md; got %#v", extDiags)
 	}
-	if !hasDiag(bExt.Diagnostics, CodePolicyExternalBrokenFragment, SeverityError, agentsSlash) {
-		t.Errorf("expected broken anchor on AGENTS.md -> setup.md#nope; got %#v", bExt.Diagnostics)
+	if !hasDiag(extDiags, CodePolicyExternalBrokenFragment, SeverityError, agentsSlash) {
+		t.Errorf("expected broken anchor on AGENTS.md -> setup.md#nope; got %#v", extDiags)
 	}
 
 	// 3. NoPolicy disables x-knopher completely.
@@ -609,12 +607,17 @@ verified: { by: "human:alice", at: "2026-06-05t12:00:00Z" }
 			RequireRootFields:      []string{"title", "description"},
 			RequireExtensionPrefix: true,
 			WarnNonConcepts:        true,
-			CheckLinksFrom:         []string{extMap, filepath.Join(parent, "missing-map.md")},
 		},
 	})
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
+	extDiags, err := CheckExternalLinks(context.Background(), b, []string{extMap, filepath.Join(parent, "missing-map.md")})
+	if err != nil {
+		t.Fatalf("CheckExternalLinks failed: %v", err)
+	}
+	b.Diagnostics = append(b.Diagnostics, extDiags...)
+	SortDiagnostics(b.Diagnostics)
 
 	if b.SymlinkToCanonical["sym2.md"] != "target.md" {
 		t.Errorf("chained symlink sym2.md -> %q, want target.md", b.SymlinkToCanonical["sym2.md"])
@@ -729,7 +732,6 @@ func TestOKFDeepCoverageEdges(t *testing.T) {
 		WarnNonConcepts:        true,
 		FailOnUnresolved:       true,
 		CheckStale:             true,
-		CheckLinksFrom:         []string{"AGENTS.md"},
 	})
 	if !merged.CheckOrphans || !merged.CheckIndexCoverage || !merged.FailOnUnresolved || !merged.CheckStale || !merged.WarnNonConcepts {
 		t.Fatalf("MergePolicy missed fields: %+v", merged)
@@ -854,12 +856,17 @@ computation: /missing.sql
 			RequireRootFields: []string{"title"},
 			RequireFields:     []string{"description"},
 			WarnNonConcepts:   true,
-			CheckLinksFrom:    []string{extMap},
 		},
 	})
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
+	extDiags, err := CheckExternalLinks(context.Background(), b, []string{extMap})
+	if err != nil {
+		t.Fatalf("CheckExternalLinks failed: %v", err)
+	}
+	b.Diagnostics = append(b.Diagnostics, extDiags...)
+	SortDiagnostics(b.Diagnostics)
 
 	errs, warns := b.DiagnosticCounts()
 	if errs == 0 || warns == 0 {
@@ -967,12 +974,17 @@ usage_window:
 		AsOf: time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC),
 		Policy: Policy{
 			CheckIndexCoverage: true,
-			CheckLinksFrom:     []string{extFile},
 		},
 	})
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
+	extDiags, err := CheckExternalLinks(context.Background(), b, []string{extFile})
+	if err != nil {
+		t.Fatalf("CheckExternalLinks failed: %v", err)
+	}
+	b.Diagnostics = append(b.Diagnostics, extDiags...)
+	SortDiagnostics(b.Diagnostics)
 
 	// 1. Expect 3 okf/invalid-timestamp warnings on sub/concept.md (last_modified, from, to).
 	tsCount := 0

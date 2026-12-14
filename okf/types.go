@@ -4,12 +4,18 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/georgebuilds/knopher/frontmatter"
 	"github.com/georgebuilds/knopher/mdscan"
+	"github.com/georgebuilds/knopher/search"
 )
+
+// DefaultMaxFileBytes is the default per-file size cap (16 MiB) enforced by
+// LoadContext when LoadOptions.MaxFileBytes is zero.
+const DefaultMaxFileBytes int64 = 16 << 20
 
 // Severity represents a validation diagnostic severity level.
 type Severity string
@@ -57,6 +63,7 @@ const (
 	CodeSymlinkBroken           = "okf/symlink-broken"
 	CodeCaseCollision           = "okf/case-collision"
 	CodeAttestationIncomplete   = "okf/attestation-incomplete"
+	CodeFileTooLarge            = "okf/file-too-large"
 
 	CodePolicyVersionMismatch        = "policy/version-mismatch"
 	CodePolicyMissingRootField       = "policy/missing-root-field"
@@ -312,4 +319,57 @@ func (b *Bundle) DiagnosticCounts() (errs, warns int) {
 		}
 	}
 	return errs, warns
+}
+
+// SearchDocuments projects all concepts in b into search.Document values ready
+// for search.Search. The opaque source identifier is echoed onto every returned
+// document and resulting search.Hit.Source (useful when searching multiple
+// bundles in one unified corpus).
+func (b *Bundle) SearchDocuments(source int) []search.Document {
+	if b == nil || len(b.Concepts) == 0 {
+		return nil
+	}
+	docs := make([]search.Document, 0, len(b.Concepts))
+	for _, c := range b.Concepts {
+		body := ""
+		if c.BodyStart < len(c.RawBytes) {
+			body = string(c.RawBytes[c.BodyStart:])
+		}
+		docs = append(docs, search.Document{
+			Source:        source,
+			Path:          c.Path,
+			Title:         c.DisplayTitle(),
+			Type:          c.Type,
+			Description:   c.Description,
+			Tags:          c.Tags,
+			Body:          body,
+			BodyStartLine: c.BodyStartLine,
+			Status:        c.Status,
+			StatusKnown:   c.StatusKnown,
+			Stale:         c.Stale,
+			TrustTier:     c.TrustTier,
+			SupersededBy:  c.SupersededBy,
+		})
+	}
+	return docs
+}
+
+// SortDiagnostics sorts diagnostics deterministically by path, line, severity
+// (errors before warnings), code, and message.
+func SortDiagnostics(diags []Diagnostic) {
+	sort.SliceStable(diags, func(i, j int) bool {
+		if diags[i].Path != diags[j].Path {
+			return diags[i].Path < diags[j].Path
+		}
+		if diags[i].Line != diags[j].Line {
+			return diags[i].Line < diags[j].Line
+		}
+		if diags[i].Severity != diags[j].Severity {
+			return diags[i].Severity == SeverityError
+		}
+		if diags[i].Code != diags[j].Code {
+			return diags[i].Code < diags[j].Code
+		}
+		return diags[i].Message < diags[j].Message
+	})
 }

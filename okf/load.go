@@ -1,8 +1,10 @@
 package okf
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -11,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/georgebuilds/knopher/frontmatter"
@@ -22,16 +25,51 @@ type LoadOptions struct {
 	AsOf         time.Time
 	Workers      int
 	SkipBodyScan bool
-	Policy       Policy
-	NoPolicy     bool
+	// MaxFileBytes caps the byte size of each Markdown file read during load.
+	// Zero uses DefaultMaxFileBytes (16 MiB); negative values disable the cap.
+	MaxFileBytes int64
+	// SkipPath optionally excludes bundle-relative slash paths (files, symlinks,
+	// or whole directories when isDir is true) before scanning or reading.
+	// Dot-prefixed entries are always excluded per OKF §3.2 before SkipPath runs.
+	SkipPath func(relPath string, isDir bool) bool
+	Policy   Policy
+	NoPolicy bool
 }
 
-// Load walks, parses, indexes, and validates an OKF bundle rooted at rootDir.
+// ParseOptions configures in-memory single-document parsing via ParseDocumentBytes.
+type ParseOptions struct {
+	VersionMode  VersionMode
+	AsOf         time.Time
+	SkipBodyScan bool
+}
+
+// Load walks, parses, indexes, and validates an OKF bundle rooted at rootDir
+// using context.Background.
 func Load(rootDir string, opts LoadOptions) (*Bundle, error) {
+	return LoadContext(context.Background(), rootDir, opts)
+}
+
+// LoadContext walks, parses, indexes, and validates an OKF bundle rooted at
+// rootDir, checking ctx cancellation during directory traversal and worker
+// execution. Fatal root I/O errors return *BundleIOError; cancellation returns
+// ctx.Err().
+func LoadContext(ctx context.Context, rootDir string, opts LoadOptions) (*Bundle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	if opts.AsOf.IsZero() {
 		opts.AsOf = time.Now().UTC()
 	} else {
 		opts.AsOf = opts.AsOf.UTC()
+	}
+
+	maxFileBytes := opts.MaxFileBytes
+	if maxFileBytes == 0 {
+		maxFileBytes = DefaultMaxFileBytes
 	}
 
 	root, err := os.OpenRoot(rootDir)
@@ -55,6 +93,9 @@ func Load(rootDir string, opts LoadOptions) (*Bundle, error) {
 	var symlinks []string
 
 	walkErr := fs.WalkDir(root.FS(), ".", func(relPath string, d fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil {
 			if relPath == "." {
 				return err
@@ -80,6 +121,13 @@ func Load(rootDir string, opts LoadOptions) (*Bundle, error) {
 			return nil
 		}
 
+		if opts.SkipPath != nil && opts.SkipPath(relPath, d.IsDir()) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+
 		typ := d.Type()
 		if typ&fs.ModeSymlink != 0 {
 			symlinks = append(symlinks, relPath)
@@ -96,7 +144,13 @@ func Load(rootDir string, opts LoadOptions) (*Bundle, error) {
 		return nil
 	})
 	if walkErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, &BundleIOError{Path: rootDir, Err: walkErr}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	sort.Strings(regularFiles)
@@ -171,10 +225,21 @@ func Load(rootDir string, opts LoadOptions) (*Bundle, error) {
 	}
 
 	// Phase 2: Load root index.md first (if present) to determine okf_version, bundle metadata, and x-knopher policy.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var bundlePolicy Policy
 	if b.Files["index.md"] {
-		raw, err := root.ReadFile("index.md")
-		if err != nil {
+		raw, tooLarge, err := readFileBounded(root, "index.md", maxFileBytes)
+		if tooLarge {
+			b.Diagnostics = append(b.Diagnostics, Diagnostic{
+				Code:     CodeFileTooLarge,
+				Severity: SeverityError,
+				Path:     "index.md",
+				Line:     1,
+				Message:  fmt.Sprintf("file exceeds maximum size limit of %d bytes", maxFileBytes),
+			})
+		} else if err != nil {
 			b.Diagnostics = append(b.Diagnostics, Diagnostic{
 				Code:     frontmatter.CodeSyntaxError,
 				Severity: SeverityError,
@@ -183,30 +248,12 @@ func Load(rootDir string, opts LoadOptions) (*Bundle, error) {
 				Message:  fmt.Sprintf("cannot read index.md: %v", err),
 			})
 		} else {
-			fmDoc, fmErr := frontmatter.Parse(raw)
-			rootDoc := &Document{
-				Path:     "index.md",
-				Kind:     DocIndex,
-				RawBytes: raw,
-			}
-			if fmErr != nil {
-				rootDoc.ParseErr = true
-				b.Diagnostics = append(b.Diagnostics, diagnosticFromParseErr("index.md", fmErr))
-				rootDoc.Scan = mdscan.Scan(raw, 0, 1)
-			} else {
-				rootDoc.HasFrontmatter = fmDoc.HasFrontmatter
-				rootDoc.Frontmatter = fmDoc.Root
-				rootDoc.BodyStart = fmDoc.BodyStart
-				rootDoc.BodyStartLine = fmDoc.BodyStartLine
-				rootDoc.Scan = mdscan.Scan(raw, fmDoc.BodyStart, fmDoc.BodyStartLine)
-				if fmDoc.HasFrontmatter && fmDoc.Root != nil {
-					var metaDiags []Diagnostic
-					b.Meta, b.VersionMode, metaDiags = parseBundleMeta(fmDoc.Root)
-					b.Diagnostics = append(b.Diagnostics, metaDiags...)
-					if !opts.NoPolicy {
-						bundlePolicy = ParsePolicyFromRootIndex(fmDoc.Root)
-					}
-				}
+			rootDoc, meta, mode, rootDiags := parseRootIndexBytes(raw, false)
+			b.Meta = meta
+			b.VersionMode = mode
+			b.Diagnostics = append(b.Diagnostics, rootDiags...)
+			if !opts.NoPolicy && rootDoc.HasFrontmatter && rootDoc.Frontmatter != nil {
+				bundlePolicy = ParsePolicyFromRootIndex(rootDoc.Frontmatter)
 			}
 			b.Docs = append(b.Docs, rootDoc)
 			b.DocByPath["index.md"] = rootDoc
@@ -241,25 +288,28 @@ func Load(rootDir string, opts LoadOptions) (*Bundle, error) {
 	}
 
 	if len(mdFiles) > 0 {
-		jobs := make(chan int, len(mdFiles))
-		for i := range mdFiles {
-			jobs <- i
-		}
-		close(jobs)
-
+		var nextIdx atomic.Int64
 		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for idx := range jobs {
+		for range workers {
+			wg.Go(func() {
+				for {
+					if ctx.Err() != nil {
+						return
+					}
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(mdFiles) {
+						return
+					}
 					p := mdFiles[idx]
-					doc, diags := parseMarkdownFile(root, p, b.VersionMode, b.AsOf, opts.SkipBodyScan)
+					doc, diags := parseMarkdownFile(root, p, b.VersionMode, b.AsOf, opts.SkipBodyScan, maxFileBytes)
 					results[idx] = fileResult{doc: doc, diagnostics: diags}
 				}
-			}()
+			})
 		}
 		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	for _, r := range results {
@@ -279,13 +329,17 @@ func Load(rootDir string, opts LoadOptions) (*Bundle, error) {
 	sort.Slice(b.Docs, func(i, j int) bool { return b.Docs[i].Path < b.Docs[j].Path })
 	sort.Slice(b.Concepts, func(i, j int) bool { return b.Concepts[i].Path < b.Concepts[j].Path })
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	// Phase 4: Build document + concept edge graphs and evaluate opt-in policy checks.
 	if !opts.SkipBodyScan {
 		b.buildGraphAndValidateLinks()
 		b.applyPolicy()
 	}
 
-	sortDiagnostics(b.Diagnostics)
+	SortDiagnostics(b.Diagnostics)
 	return b, nil
 }
 
@@ -386,8 +440,143 @@ func classifyVersion(v string) VersionMode {
 	return Version03
 }
 
-func parseMarkdownFile(root *os.Root, relPath string, mode VersionMode, asOf time.Time, skipBodyScan bool) (*Document, []Diagnostic) {
-	raw, err := root.ReadFile(relPath)
+func readFileBounded(root *os.Root, relPath string, maxBytes int64) ([]byte, bool, error) {
+	f, err := root.Open(relPath)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	return readBounded(f, maxBytes)
+}
+
+func readBounded(f *os.File, maxBytes int64) ([]byte, bool, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if maxBytes > 0 && fi.Size() > maxBytes {
+		return nil, true, nil
+	}
+
+	if maxBytes <= 0 {
+		raw, err := io.ReadAll(f)
+		return raw, false, err
+	}
+
+	// Read directly into a single preallocated buffer (matching os.ReadFile),
+	// capping growth at maxBytes+1 so files that grow concurrently cannot trigger
+	// unbounded allocations.
+	initCap := int(fi.Size()) + 1
+	if initCap < 512 {
+		initCap = 512
+	}
+	if int64(initCap) > maxBytes+1 {
+		initCap = int(maxBytes + 1)
+	}
+	buf := make([]byte, 0, initCap)
+	for {
+		if len(buf) == cap(buf) {
+			if int64(len(buf)) > maxBytes {
+				return nil, true, nil
+			}
+			nextCap := cap(buf) * 2
+			if int64(nextCap) > maxBytes+1 {
+				nextCap = int(maxBytes + 1)
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		n, rerr := f.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if int64(len(buf)) > maxBytes {
+			return nil, true, nil
+		}
+		if rerr == io.EOF {
+			return buf, false, nil
+		}
+		if rerr != nil {
+			return nil, false, rerr
+		}
+	}
+}
+
+func parseRootIndexBytes(raw []byte, skipBodyScan bool) (*Document, BundleMeta, VersionMode, []Diagnostic) {
+	fmDoc, fmErr := frontmatter.Parse(raw)
+	rootDoc := &Document{
+		Path:     "index.md",
+		Kind:     DocIndex,
+		RawBytes: raw,
+	}
+	var meta BundleMeta
+	mode := VersionUnversioned
+	var diags []Diagnostic
+	if fmErr != nil {
+		rootDoc.ParseErr = true
+		diags = append(diags, diagnosticFromParseErr("index.md", fmErr))
+		if !skipBodyScan {
+			rootDoc.Scan = mdscan.Scan(raw, 0, 1)
+		}
+		return rootDoc, meta, mode, diags
+	}
+	rootDoc.HasFrontmatter = fmDoc.HasFrontmatter
+	rootDoc.Frontmatter = fmDoc.Root
+	rootDoc.BodyStart = fmDoc.BodyStart
+	rootDoc.BodyStartLine = fmDoc.BodyStartLine
+	if !skipBodyScan {
+		rootDoc.Scan = mdscan.Scan(raw, fmDoc.BodyStart, fmDoc.BodyStartLine)
+	}
+	if fmDoc.HasFrontmatter && fmDoc.Root != nil {
+		var metaDiags []Diagnostic
+		meta, mode, metaDiags = parseBundleMeta(fmDoc.Root)
+		diags = append(diags, metaDiags...)
+	}
+	return rootDoc, meta, mode, diags
+}
+
+// ParseDocumentBytes parses and validates a single Markdown document in memory
+// without touching the filesystem. relPath is the bundle-relative slash path
+// (such as "index.md", "log.md", "sub/index.md", or "tables/orders.md") used
+// for OKF reserved-filename rules and diagnostics.
+func ParseDocumentBytes(relPath string, raw []byte, opts ParseOptions) (*Document, []Diagnostic) {
+	normPath := strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/")
+	normPath = strings.TrimPrefix(normPath, "/")
+	if normPath != "" {
+		normPath = path.Clean(normPath)
+		if normPath == "." {
+			normPath = ""
+		}
+	}
+
+	asOf := opts.AsOf
+	if asOf.IsZero() {
+		asOf = time.Now().UTC()
+	} else {
+		asOf = asOf.UTC()
+	}
+
+	var doc *Document
+	var diags []Diagnostic
+	if normPath == "index.md" {
+		doc, _, _, diags = parseRootIndexBytes(raw, opts.SkipBodyScan)
+	} else {
+		doc, diags = parseDocumentBytes(normPath, raw, opts.VersionMode, asOf, opts.SkipBodyScan)
+	}
+	SortDiagnostics(diags)
+	return doc, diags
+}
+
+func parseMarkdownFile(root *os.Root, relPath string, mode VersionMode, asOf time.Time, skipBodyScan bool, maxFileBytes int64) (*Document, []Diagnostic) {
+	raw, tooLarge, err := readFileBounded(root, relPath, maxFileBytes)
+	if tooLarge {
+		return nil, []Diagnostic{{
+			Code:     CodeFileTooLarge,
+			Severity: SeverityError,
+			Path:     relPath,
+			Line:     1,
+			Message:  fmt.Sprintf("file exceeds maximum size limit of %d bytes", maxFileBytes),
+		}}
+	}
 	if err != nil {
 		return nil, []Diagnostic{{
 			Code:     frontmatter.CodeSyntaxError,
@@ -397,6 +586,10 @@ func parseMarkdownFile(root *os.Root, relPath string, mode VersionMode, asOf tim
 			Message:  fmt.Sprintf("cannot read file: %v", err),
 		}}
 	}
+	return parseDocumentBytes(relPath, raw, mode, asOf, skipBodyScan)
+}
+
+func parseDocumentBytes(relPath string, raw []byte, mode VersionMode, asOf time.Time, skipBodyScan bool) (*Document, []Diagnostic) {
 
 	base := path.Base(relPath)
 	fmDoc, fmErr := frontmatter.Parse(raw)
@@ -1302,22 +1495,4 @@ func diagnosticFromParseErr(relPath string, err error) Diagnostic {
 		Line:     1,
 		Message:  err.Error(),
 	}
-}
-
-func sortDiagnostics(diags []Diagnostic) {
-	sort.SliceStable(diags, func(i, j int) bool {
-		if diags[i].Path != diags[j].Path {
-			return diags[i].Path < diags[j].Path
-		}
-		if diags[i].Line != diags[j].Line {
-			return diags[i].Line < diags[j].Line
-		}
-		if diags[i].Severity != diags[j].Severity {
-			return diags[i].Severity == SeverityError
-		}
-		if diags[i].Code != diags[j].Code {
-			return diags[i].Code < diags[j].Code
-		}
-		return diags[i].Message < diags[j].Message
-	})
 }

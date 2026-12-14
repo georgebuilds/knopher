@@ -9,7 +9,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -286,160 +285,36 @@ type refError struct {
 
 func (e *refError) Error() string { return e.message }
 
-// resolveDocRef resolves a user-supplied reference against b deterministically:
-// 1. Exact bundle-relative path (or CWD-relative / absolute filesystem path inside b.RootDir)
-// 2. ref + ".md"
-// 3. ref + "/index.md" (when !conceptsOnly; root index for "" / ".")
-// 4. Unique bare filename stem over Concepts only (never matching index.md or log.md).
+// resolveDocRef delegates forgiving reference resolution to okf.Bundle.ResolveRef
+// and formats CLI-specific error messages and hints.
 func resolveDocRef(b *okf.Bundle, cfg globalConfig, rawRef string, conceptsOnly bool) (*okf.Document, error) {
-	s := strings.TrimSpace(rawRef)
-	if s == "" {
+	if strings.TrimSpace(rawRef) == "" {
 		return nil, &refError{message: "empty target reference"}
 	}
-
-	// Build candidate bundle-relative paths.
-	var candidates []string
-	addCand := func(p string) {
-		p = strings.ReplaceAll(p, "\\", "/")
-		p = strings.TrimPrefix(p, "/")
-		c := path.Clean(p)
-		if c == ".." || strings.HasPrefix(c, "../") {
-			return
-		}
-		candidates = append(candidates, c)
+	doc, err := b.ResolveRef(rawRef, okf.ResolveOptions{
+		AllowReserved: !conceptsOnly,
+		WorkDir:       cfg.wd,
+	})
+	if err == nil {
+		return doc, nil
 	}
-
-	// Check if rawRef is a CWD-relative or absolute path pointing inside b.RootDir
-	// (e.g. `knp --root wiki show wiki/cost/budgets.md`).
-	if relFromFS, ok := stripBundleRootFromFSPath(b.RootDir, cfg.wd, s); ok {
-		addCand(relFromFS)
-	}
-	addCand(s)
-
-	lookup := func(rel string) (*okf.Document, bool) {
-		if canon, isSym := b.SymlinkToCanonical[rel]; isSym {
-			rel = canon
-		}
-		doc, ok := b.DocByPath[rel]
-		if !ok {
-			return nil, false
-		}
-		if conceptsOnly && doc.Kind != okf.DocConcept {
-			return nil, false
-		}
-		return doc, true
-	}
-
-	// 1. Exact match.
-	for _, c := range candidates {
-		if c == "." {
-			if !conceptsOnly {
-				if doc, ok := lookup("index.md"); ok {
-					return doc, nil
-				}
-			}
-			continue
-		}
-		if doc, ok := lookup(c); ok {
-			return doc, nil
-		}
-	}
-
-	// 2. ref + ".md".
-	for _, c := range candidates {
-		if c == "." || strings.HasSuffix(c, ".md") {
-			continue
-		}
-		if doc, ok := lookup(c + ".md"); ok {
-			return doc, nil
-		}
-	}
-
-	// 3. ref + "/index.md" (for non-concept-only callers such as show/links).
-	if !conceptsOnly {
-		for _, c := range candidates {
-			if c == "." {
-				continue
-			}
-			idxPath := strings.TrimSuffix(c, "/") + "/index.md"
-			if doc, ok := lookup(idxPath); ok {
-				return doc, nil
-			}
-		}
-	}
-
-	// Check if rawRef names an existing directory that has no index.md -> targeted hint.
-	for _, c := range candidates {
-		dirPath := strings.TrimSuffix(c, "/")
-		if b.Dirs[dirPath] {
+	var re *okf.RefError
+	if errors.As(err, &re) {
+		switch {
+		case errors.Is(re, okf.ErrDirNoIndex):
 			return nil, &refError{
-				message: fmt.Sprintf("directory %q has no index.md (try '%s list --prefix %s/')", dirPath, cfg.prog, dirPath),
+				message: fmt.Sprintf("directory %q has no index.md (try '%s list --prefix %s/')", re.Dir, cfg.prog, re.Dir),
 			}
+		case errors.Is(re, okf.ErrRefAmbiguous):
+			return nil, &refError{message: re.Error()}
+		case errors.Is(re, okf.ErrRefNotFound):
+			if conceptsOnly {
+				return nil, &refError{message: fmt.Sprintf("concept not found: %s", rawRef)}
+			}
+			return nil, &refError{message: fmt.Sprintf("document not found: %s", rawRef)}
 		}
 	}
-
-	// 4. Unique bare filename stem over Concepts ONLY (never colliding on index.md / log.md).
-	norm := strings.ReplaceAll(strings.TrimPrefix(s, "/"), "\\", "/")
-	if !strings.Contains(norm, "/") {
-		stem := strings.TrimSuffix(norm, ".md")
-		if stem != "" && stem != "index" && stem != "log" {
-			var matches []*okf.Document
-			for _, c := range b.Concepts {
-				cStem := strings.TrimSuffix(path.Base(c.Path), ".md")
-				if cStem == stem {
-					if d, ok := b.DocByPath[c.Path]; ok {
-						matches = append(matches, d)
-					}
-				}
-			}
-			if len(matches) == 1 {
-				return matches[0], nil
-			}
-			if len(matches) > 1 {
-				paths := make([]string, len(matches))
-				for i, m := range matches {
-					paths[i] = m.Path
-				}
-				sort.Strings(paths)
-				return nil, &refError{
-					message: fmt.Sprintf("ambiguous reference %q; matching concepts: %s", rawRef, strings.Join(paths, ", ")),
-				}
-			}
-		}
-	}
-
-	if conceptsOnly {
-		return nil, &refError{message: fmt.Sprintf("concept not found: %s", rawRef)}
-	}
-	return nil, &refError{message: fmt.Sprintf("document not found: %s", rawRef)}
-}
-
-func stripBundleRootFromFSPath(rootDir, wd, rawRef string) (string, bool) {
-	absRoot, err := filepath.Abs(rootDir)
-	if err != nil {
-		return "", false
-	}
-	if evalRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
-		absRoot = evalRoot
-	}
-
-	var candidate string
-	if filepath.IsAbs(rawRef) {
-		candidate = filepath.Clean(rawRef)
-	} else if wd != "" {
-		candidate = filepath.Clean(filepath.Join(wd, rawRef))
-	} else {
-		return "", false
-	}
-	if evalCand, err := filepath.EvalSymlinks(candidate); err == nil {
-		candidate = evalCand
-	}
-
-	rel, err := filepath.Rel(absRoot, candidate)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", false
-	}
-	return filepath.ToSlash(rel), true
+	return nil, err
 }
 
 // --- help ---
