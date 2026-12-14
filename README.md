@@ -1,13 +1,18 @@
 # Knopher (`knp`)
 
-[![Go](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![Go Reference](https://pkg.go.dev/badge/github.com/georgebuilds/knopher.svg)](https://pkg.go.dev/github.com/georgebuilds/knopher)
 [![OKF](https://img.shields.io/badge/OKF-v0.3-0d9488)](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md)
 [![codecov](https://codecov.io/gh/georgebuilds/knopher/graph/badge.svg?token=2RWUSH5HBU)](https://codecov.io/gh/georgebuilds/knopher)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-Knopher is a zero-dependency, zero-CGO Go CLI for searching, reading, traversing, and validating [Open Knowledge Format (OKF) v0.3](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md) Markdown knowledge bundles. It works directly over a personal wiki vault or a project Git repository without required config files, background daemons, or a required index.
+Knopher is a zero-dependency, zero-CGO Go CLI and Go library for searching, reading, traversing, and validating [Open Knowledge Format (OKF) v0.3](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md) Markdown knowledge bundles directly from disk. It works over a personal wiki vault or a project Git repository without required config files, background daemons, or a prebuilt index.
 
-## Install
+> **CLI (`knopher` / `knp`):** [Install CLI](#install-cli) · [Usage & commands](#usage) · [Validation policies](#declarative-validation-policies-x-knopher-and-cli-flags)
+>
+> **Go Library (`go get`):** [Use as a Go Library](#use-as-a-go-library) · [Public packages](#public-packages) · [Go API quickstart](#go-api-quickstart) · [Stability & scope contract](#versioning-stability-and-scope-contract)
+
+## Install (CLI)
 
 The [v0.2.1 release](https://github.com/georgebuilds/knopher/releases/tag/v0.2.1) includes binaries for Linux, macOS, and Windows. [Try the three-file wiki](https://georgebuilds.github.io/knopher/#three-file-wiki) to install the Linux x86-64 archive, locate a broken Markdown link, and verify the repair.
 
@@ -19,9 +24,16 @@ brew install georgebuilds/tap/knopher
 
 This builds `knopher` from source with `CGO_ENABLED=0` and installs `knp` as a symlink to `knopher`.
 
-### From source
+### With Go
 
-Requires Go 1.27.4 or newer.
+Requires Go 1.26.3 or newer. Install the CLI binaries from `./cmd/...`:
+
+```sh
+CGO_ENABLED=0 go install github.com/georgebuilds/knopher/cmd/knopher@latest
+CGO_ENABLED=0 go install github.com/georgebuilds/knopher/cmd/knp@latest
+```
+
+### From a local clone
 
 ```sh
 CGO_ENABLED=0 go build -o bin/knopher ./cmd/knopher
@@ -107,7 +119,7 @@ x-knopher:
 ---
 ```
 
-Checking links in Markdown files outside the bundle (such as a repository's `AGENTS.md`) is strictly CLI-only via `--check-links-from FILE` so untrusted bundles can never read files outside `--root`.
+Checking links in Markdown files outside the bundle (such as a repository's `AGENTS.md`) is strictly host/CLI-only via `--check-links-from FILE` so untrusted bundles can never read files outside `--root`.
 
 ### Output and exit codes
 
@@ -117,6 +129,58 @@ Checking links in Markdown files outside the bundle (such as a repository's `AGE
   - `0`: Success (including 0 matches in `search` and `list`).
   - `1`: Validation failure (`validate`), or missing/ambiguous target or `superseded_by` cycle (`show`, `links`, `read`, `neighbors`).
   - `2`: Invalid CLI flags, malformed `--as-of`, unreadable/overlapping `--root`, or fatal bundle I/O error.
+
+## Use as a Go Library
+
+Requires Go 1.26.3 or newer and adds zero transitive dependencies to `go.sum`:
+
+```sh
+go get github.com/georgebuilds/knopher
+```
+
+### Public packages
+
+| Import path | Responsibility |
+| --- | --- |
+| `github.com/georgebuilds/knopher/okf` | Rooted `os.OpenRoot` bundle loader (`LoadContext`, `SkipPath`, `MaxFileBytes`), in-memory `ParseDocumentBytes`, concept and document graphs, forgiving `ResolveRef`, multi-hop `Neighbors`, `SearchDocuments`, OKF v0.3 + `x-knopher` diagnostics, and host-only `CheckExternalLinks`. |
+| `github.com/georgebuilds/knopher/search` | Pure in-memory field-weighted BM25F ranker, lifecycle demotion, metadata and custom `Options.Filter` predicates, and line-anchored match snippets (`Hit.Line`). |
+| `github.com/georgebuilds/knopher/frontmatter` | Pure in-memory OKF v0.3 YAML 1.2 Core Schema parser, `Node.ToMap` / `Node.ToAny`, `QuoteString`, `FormatHeader`, and byte-preserving `SpliceScalar`. |
+| `github.com/georgebuilds/knopher/mdscan` | Pure in-memory single-pass CommonMark + GFM structural scanner (`Scan`, `GitHubSlug`, `ResolveHeading`, `LineText`, `SectionBody`). |
+
+Command-line flag parsing, terminal formatting, JSON envelopes, and exit codes remain private under `internal/cli`.
+
+### Go API quickstart
+
+The snippet below is compiled and verified on every test run in [`okf/example_test.go`](okf/example_test.go) (`ExampleLoadContext`). Additional runnable examples live in [`frontmatter/example_test.go`](frontmatter/example_test.go), [`mdscan/example_test.go`](mdscan/example_test.go), and [`search/example_test.go`](search/example_test.go).
+
+```go
+b, err := okf.LoadContext(ctx, "./docs/knowledge", okf.LoadOptions{
+	Workers: 4,
+})
+if err != nil {
+	return err // fatal root I/O (*okf.BundleIOError) or ctx.Err()
+}
+if b.HasErrors() {
+	for _, d := range b.Diagnostics {
+		log.Printf("%s:%d [%s] %s", d.Path, d.Line, d.Code, d.Message)
+	}
+}
+resp := search.Search(b.SearchDocuments(0), "orders sla", search.Options{
+	Current: true,
+	Limit:   5,
+})
+for _, hit := range resp.Hits {
+	fmt.Printf("%s:%d (%.4f) %s\n", hit.Path, hit.Line, hit.Score, hit.Title)
+}
+```
+
+### Versioning, stability, and scope contract
+
+- **Pre-1.0 SemVer discipline:** Starting in `v0.3.0`, patch releases (`v0.3.x`) do not break exported signatures or semantics in `okf`, `search`, `frontmatter`, or `mdscan`. Any breaking API refinement before `v1.0.0` increments the minor version (`v0.4.0`) with migration notes.
+- **Zero transitive dependencies:** `go.mod` declares no `require` directives (enforced in CI via `go list -m all`). Importing Knopher never pulls third-party YAML or Markdown packages into your module graph, and all packages build with `CGO_ENABLED=0`.
+- **Rooted read-only I/O:** `okf.LoadContext` confines bundle reads via `os.OpenRoot`, caps per-file size via `LoadOptions.MaxFileBytes` (default `okf.DefaultMaxFileBytes`, 16 MiB), and never mutates files on disk. Bundle-declared `x-knopher` metadata cannot trigger reads outside the bundle root; external link validation requires an explicit host call to `okf.CheckExternalLinks`.
+- **In-memory authoring helpers only:** `frontmatter.FormatHeader`, `frontmatter.SpliceScalar`, `frontmatter.QuoteString`, and `okf.ParseDocumentBytes` operate strictly on `[]byte` in memory without importing `os`.
+- **Out of scope for the library:** CLI flag parsing, human terminal tables, exit codes (`internal/cli`), background file watchers, and host-specific atomic file write policies stay outside the public Go packages.
 
 ## Development
 
