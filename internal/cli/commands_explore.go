@@ -480,13 +480,16 @@ func runRead(cfg globalConfig, args []string, env Env) int {
 		if ent.Stale {
 			statusBadge += " [stale]"
 		}
-		if ent.Body != "" {
+		if i == 0 || fullBodies {
 			if i > 0 {
 				fmt.Fprintln(env.Out)
 			}
-			fmt.Fprintf(env.Out, "=== %s  [%s]  %s%s ===\n\n%s\n", ent.Path, ent.Type, ent.Title, statusBadge, ent.Body)
+			fmt.Fprintf(env.Out, "=== %s  [%s]  %s%s ===\n", ent.Path, ent.Type, ent.Title, statusBadge)
+			if ent.Body != "" {
+				fmt.Fprintf(env.Out, "\n%s\n", ent.Body)
+			}
 		} else {
-			if i == 1 && !fullBodies {
+			if i == 1 {
 				fmt.Fprintf(env.Out, "\nLinked concepts (run '%s show <path>' for full text or '%s read --full %s'):\n\n", cfg.prog, cfg.prog, startDoc.Path)
 			}
 			fmt.Fprintf(env.Out, "- %s  [%s]  %s%s\n", ent.Path, ent.Type, ent.Title, statusBadge)
