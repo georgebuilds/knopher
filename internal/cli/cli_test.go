@@ -1617,3 +1617,100 @@ func TestSearchExactFitSnippetJSON(t *testing.T) {
 		t.Fatalf("expected the full exact-fit snippet, got %+v", result)
 	}
 }
+
+func TestReadEmptyBodyTextFormatting(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root, "index.md", "---\nokf_version: \"0.3\"\ntitle: Empty Body Bundle\n---\n")
+	writeFixture(t, root, "empty-root.md", `---
+type: Concept
+title: Empty Root
+description: Frontmatter-only root concept.
+status: deprecated
+superseded_by: neighbor.md
+---
+`)
+	writeFixture(t, root, "whitespace-root.md", `---
+type: Concept
+title: Whitespace Root
+---
+   
+	
+`)
+	writeFixture(t, root, "hub.md", `---
+type: Concept
+title: Hub
+---
+
+Hub links to [Empty Neighbor](empty-neighbor.md) and [Neighbor](neighbor.md).
+`)
+	writeFixture(t, root, "empty-neighbor.md", `---
+type: Concept
+title: Empty Neighbor
+description: Stub neighbor without a body.
+---
+`)
+	writeFixture(t, root, "neighbor.md", `---
+type: Concept
+title: Neighbor
+description: Active replacement concept.
+---
+
+Neighbor body text.
+`)
+
+	// 1. Empty-body root with a linked neighbor (default summary mode for neighbors).
+	code, out, errOut := runCLI([]string{"knp", "--root", root, "read", "--depth", "1", "empty-root.md"}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("read empty-root.md failed code=%d err=%q", code, errOut)
+	}
+	wantRoot := "=== empty-root.md  [Concept]  Empty Root (deprecated; superseded by neighbor.md) ===\n" +
+		"\n" +
+		"Linked concepts (run 'knp show <path>' for full text or 'knp read --full empty-root.md'):\n" +
+		"\n" +
+		"- neighbor.md  [Concept]  Neighbor\n" +
+		"  Active replacement concept.\n"
+	if out != wantRoot {
+		t.Fatalf("read empty-root.md mismatch:\ngot:\n%q\nwant:\n%q", out, wantRoot)
+	}
+
+	// 2. Whitespace-only root with no neighbors.
+	code, out, errOut = runCLI([]string{"knopher", "--root", root, "read", "--depth", "0", "whitespace-root.md"}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("read whitespace-root.md failed code=%d err=%q", code, errOut)
+	}
+	wantWS := "=== whitespace-root.md  [Concept]  Whitespace Root ===\n"
+	if out != wantWS {
+		t.Fatalf("read whitespace-root.md mismatch:\ngot:\n%q\nwant:\n%q", out, wantWS)
+	}
+
+	// 3. --full mode with an empty-body neighbor between non-empty concepts.
+	code, out, errOut = runCLI([]string{"knp", "--root", root, "read", "--depth", "1", "--full", "hub.md"}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("read --full hub.md failed code=%d err=%q", code, errOut)
+	}
+	wantFull := "=== hub.md  [Concept]  Hub ===\n" +
+		"\n" +
+		"Hub links to [Empty Neighbor](empty-neighbor.md) and [Neighbor](neighbor.md).\n" +
+		"\n" +
+		"=== empty-neighbor.md  [Concept]  Empty Neighbor ===\n" +
+		"\n" +
+		"=== neighbor.md  [Concept]  Neighbor ===\n" +
+		"\n" +
+		"Neighbor body text.\n"
+	if out != wantFull {
+		t.Fatalf("read --full hub.md mismatch:\ngot:\n%q\nwant:\n%q", out, wantFull)
+	}
+
+	// 4. --json mode stays valid and omits empty body fields.
+	code, out, errOut = runCLI([]string{"knp", "--root", root, "read", "--depth", "1", "--full", "--json", "hub.md"}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("read --full --json hub.md failed code=%d err=%q", code, errOut)
+	}
+	var env readJSONEnvelope
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		t.Fatalf("unmarshal read --json: %v", err)
+	}
+	if len(env.Concepts) != 3 || env.Concepts[1].Path != "empty-neighbor.md" || env.Concepts[1].Body != "" {
+		t.Fatalf("unexpected JSON concepts: %+v", env.Concepts)
+	}
+}
