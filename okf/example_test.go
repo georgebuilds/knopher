@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/georgebuilds/knopher/okf"
 	"github.com/georgebuilds/knopher/search"
@@ -79,4 +80,29 @@ func ExampleParsePolicy() {
 	fmt.Printf("orphan=%s diagnostics=%d\n", pol.RuleLevel(okf.CodePolicyOrphan), len(diags))
 	// Output:
 	// orphan=error diagnostics=0
+}
+
+func ExampleBundle_WithFile() {
+	ctx := context.Background()
+	asOf := time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC)
+	b, err := okf.LoadMemory(ctx, map[string][]byte{
+		"index.md":  []byte("---\nokf_version: \"0.3\"\ntitle: Demo\n---\n"),
+		"orders.md": []byte("---\ntype: Table\ntitle: Orders\nstale_after: \"2026-06-15\"\n---\n# Orders\n"),
+	}, okf.LoadOptions{AsOf: asOf})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Dry-run a candidate edit in memory before writing to disk.
+	candidate := []byte("---\ntype: Table\ntitle: Orders\nstale_after: \"2026-06-15\"\n---\n# Orders\n\nSee [missing](nope.md).\n")
+	dryRun, err := b.WithFile(ctx, "orders.md", candidate)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Re-evaluate staleness at a later timestamp without mutating the original bundle.
+	future := b.Revalidate(okf.Policy{CheckStale: true}, time.Date(2026, 6, 20, 0, 0, 0, 0, time.UTC))
+	fmt.Printf("orig=%d dryRun=%s future=%s\n", len(b.AllDiagnostics()), dryRun.AllDiagnostics()[0].Code, future[0].Code)
+	// Output:
+	// orig=0 dryRun=okf/unresolved-link future=okf/stale-concept
 }

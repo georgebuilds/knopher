@@ -610,6 +610,30 @@ func MergePolicy(base, overlay Policy) Policy {
 	return out
 }
 
+func cloneStringSlice(s []string) []string {
+	if s == nil {
+		return nil
+	}
+	cp := make([]string, len(s))
+	copy(cp, s)
+	return cp
+}
+
+func clonePolicy(p Policy) Policy {
+	cp := p
+	cp.RequireRootFields = cloneStringSlice(p.RequireRootFields)
+	cp.RequireFields = cloneStringSlice(p.RequireFields)
+	cp.ForbidFields = cloneStringSlice(p.ForbidFields)
+	cp.RequireHeadings = cloneStringSlice(p.RequireHeadings)
+	if p.Rules != nil {
+		cp.Rules = make(map[string]RuleLevel, len(p.Rules))
+		for k, v := range p.Rules {
+			cp.Rules[k] = v
+		}
+	}
+	return cp
+}
+
 func appendUniqueStrings(base, extra []string) []string {
 	seen := make(map[string]bool, len(base)+len(extra))
 	var out []string
@@ -645,17 +669,63 @@ func applyRuleOverrides(diags []Diagnostic, rules map[string]RuleLevel) []Diagno
 	return out
 }
 
+// Revalidate re-evaluates policy checks and stale_after deadlines against b
+// without mutating b (b.Diagnostics, b.EffectivePolicy, b.AsOf, and
+// Concept.Stale remain unchanged).
+//
+// Evaluation starts from b's pre-policy conformance diagnostics so previous
+// rule suppressions or severity escalations on b do not mask rules under
+// policy. When asOf is zero, b.AsOf is used (falling back to time.Now().UTC()
+// if b.AsOf is also zero). If b was loaded with LoadOptions{SkipBodyScan: true},
+// body-dependent policy checks (policy/missing-heading, policy/orphan, and
+// policy/unindexed-concept) are skipped while frontmatter, staleness, and
+// per-rule overrides still run.
+func (b *Bundle) Revalidate(policy Policy, asOf time.Time) []Diagnostic {
+	if b == nil {
+		return nil
+	}
+	if asOf.IsZero() {
+		if !b.AsOf.IsZero() {
+			asOf = b.AsOf.UTC()
+		} else {
+			asOf = time.Now().UTC()
+		}
+	} else {
+		asOf = asOf.UTC()
+	}
+	return b.evaluatePolicy(policy, asOf)
+}
+
 // applyPolicy evaluates all opt-in policy checks and per-rule severity
-// overrides on b using b.EffectivePolicy.
+// overrides on b using b.EffectivePolicy and b.AsOf.
 func (b *Bundle) applyPolicy() {
-	p := b.EffectivePolicy
+	b.Diagnostics = b.evaluatePolicy(b.EffectivePolicy, b.AsOf)
+}
+
+// evaluatePolicy runs Phase (f) without mutating b, returning a fresh sorted
+// diagnostic slice.
+func (b *Bundle) evaluatePolicy(p Policy, asOf time.Time) []Diagnostic {
+	base := b.rawDiagnostics
+	if !b.hasRawDiagnostics {
+		base = b.Diagnostics
+	}
+	diags := make([]Diagnostic, len(base))
+	copy(diags, base)
+
 	rules := p.normalizedRules()
 
 	// 1. Opt-in --check-stale: emit okf/stale-concept for valid stale concepts (decoupled from default validate).
 	if lvl := rules[CodeStaleConcept]; lvl.Enabled() {
 		sev := lvl.Severity(SeverityWarning)
 		for _, c := range b.Concepts {
-			if c.Stale && !c.StaleMalformed {
+			if c.StaleMalformed {
+				continue
+			}
+			isStale := c.Stale
+			if !asOf.IsZero() && c.StaleAfter != nil {
+				isStale = !asOf.Before(*c.StaleAfter)
+			}
+			if isStale {
 				line := 1
 				if c.Frontmatter != nil {
 					if e, ok := c.Frontmatter.Lookup("stale_after"); ok {
@@ -664,9 +734,9 @@ func (b *Bundle) applyPolicy() {
 				}
 				msg := "concept is stale"
 				if c.StaleAfter != nil {
-					msg = fmt.Sprintf("concept is stale (as-of %s >= stale_after %s)", b.AsOf.Format(time.RFC3339), c.StaleAfter.Format(time.RFC3339))
+					msg = fmt.Sprintf("concept is stale (as-of %s >= stale_after %s)", asOf.Format(time.RFC3339), c.StaleAfter.Format(time.RFC3339))
 				}
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
+				diags = append(diags, Diagnostic{
 					Code:     CodeStaleConcept,
 					Severity: sev,
 					Path:     c.Path,
@@ -683,14 +753,14 @@ func (b *Bundle) applyPolicy() {
 	if p.RequireVersion != "" && rules[CodePolicyVersionMismatch] != RuleOff {
 		sev := rules[CodePolicyVersionMismatch].Severity(SeverityError)
 		if rootIdx == nil {
-			b.Diagnostics = append(b.Diagnostics, Diagnostic{
+			diags = append(diags, Diagnostic{
 				Code:     CodePolicyVersionMismatch,
 				Severity: sev,
 				Path:     ".",
 				Message:  fmt.Sprintf("bundle root index.md is required to declare okf_version: %q", p.RequireVersion),
 			})
 		} else if !rootIdx.HasFrontmatter || rootIdx.Frontmatter == nil {
-			b.Diagnostics = append(b.Diagnostics, Diagnostic{
+			diags = append(diags, Diagnostic{
 				Code:     CodePolicyVersionMismatch,
 				Severity: sev,
 				Path:     "index.md",
@@ -704,7 +774,7 @@ func (b *Bundle) applyPolicy() {
 				if verLine == 0 {
 					verLine = 1
 				}
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
+				diags = append(diags, Diagnostic{
 					Code:     CodePolicyVersionMismatch,
 					Severity: sev,
 					Path:     "index.md",
@@ -720,7 +790,7 @@ func (b *Bundle) applyPolicy() {
 		sev := rules[CodePolicyMissingRootField].Severity(SeverityWarning)
 		for _, field := range p.RequireRootFields {
 			if rootIdx == nil || rootIdx.Frontmatter == nil {
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
+				diags = append(diags, Diagnostic{
 					Code:     CodePolicyMissingRootField,
 					Severity: sev,
 					Path:     "index.md",
@@ -731,7 +801,7 @@ func (b *Bundle) applyPolicy() {
 			}
 			n, _, ok := rootIdx.Frontmatter.LookupPath(field)
 			if !ok || n.IsEmpty() {
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
+				diags = append(diags, Diagnostic{
 					Code:     CodePolicyMissingRootField,
 					Severity: sev,
 					Path:     "index.md",
@@ -748,7 +818,7 @@ func (b *Bundle) applyPolicy() {
 		sev := extPrefixLvl.Severity(SeverityWarning)
 		for _, e := range rootIdx.Frontmatter.Entries {
 			if !knownRootIndexKeys[e.Key] && !strings.HasPrefix(e.Key, "x-") {
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
+				diags = append(diags, Diagnostic{
 					Code:     CodePolicyUnprefixedExtensionKey,
 					Severity: sev,
 					Path:     "index.md",
@@ -772,7 +842,7 @@ func (b *Bundle) applyPolicy() {
 						}
 					}
 				}
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
+				diags = append(diags, Diagnostic{
 					Code:     CodePolicyNonConcept,
 					Severity: sev,
 					Path:     doc.Path,
@@ -783,14 +853,14 @@ func (b *Bundle) applyPolicy() {
 		}
 	}
 
-	// Parse --require-heading specs once.
+	// Parse --require-heading specs once (body-scan-dependent; skipped when b.skipBodyScan is true).
 	type headingReq struct {
 		level int // 0 means any level
 		text  string
 		raw   string
 	}
 	var headingReqs []headingReq
-	if rules[CodePolicyMissingHeading] != RuleOff {
+	if !b.skipBodyScan && rules[CodePolicyMissingHeading] != RuleOff {
 		for _, raw := range p.RequireHeadings {
 			lvl := 0
 			txt := strings.TrimSpace(raw)
@@ -823,7 +893,7 @@ func (b *Bundle) applyPolicy() {
 			for _, field := range p.RequireFields {
 				n, _, ok := c.Frontmatter.LookupPath(field)
 				if !ok || n.IsEmpty() {
-					b.Diagnostics = append(b.Diagnostics, Diagnostic{
+					diags = append(diags, Diagnostic{
 						Code:     CodePolicyMissingField,
 						Severity: missingFieldSev,
 						Path:     c.Path,
@@ -837,7 +907,7 @@ func (b *Bundle) applyPolicy() {
 		if rules[CodePolicyForbiddenField] != RuleOff {
 			for _, field := range p.ForbidFields {
 				if _, line, ok := c.Frontmatter.LookupPath(field); ok {
-					b.Diagnostics = append(b.Diagnostics, Diagnostic{
+					diags = append(diags, Diagnostic{
 						Code:     CodePolicyForbiddenField,
 						Severity: forbidFieldSev,
 						Path:     c.Path,
@@ -851,7 +921,7 @@ func (b *Bundle) applyPolicy() {
 		if extPrefixLvl.Enabled() && c.Frontmatter != nil {
 			for _, e := range c.Frontmatter.Entries {
 				if !knownConceptKeys[e.Key] && !strings.HasPrefix(e.Key, "x-") {
-					b.Diagnostics = append(b.Diagnostics, Diagnostic{
+					diags = append(diags, Diagnostic{
 						Code:     CodePolicyUnprefixedExtensionKey,
 						Severity: extPrefixSev,
 						Path:     c.Path,
@@ -862,62 +932,71 @@ func (b *Bundle) applyPolicy() {
 			}
 		}
 
-		for _, hr := range headingReqs {
-			found := false
-			for _, h := range c.Scan.Headings {
-				if (hr.level == 0 || h.Level == hr.level) && strings.EqualFold(strings.TrimSpace(h.Text), hr.text) {
-					found = true
-					break
+		if !b.skipBodyScan {
+			scan := c.Scan
+			if c.Doc != nil {
+				scan = c.Doc.Scan
+			}
+			for _, hr := range headingReqs {
+				found := false
+				for _, h := range scan.Headings {
+					if (hr.level == 0 || h.Level == hr.level) && strings.EqualFold(strings.TrimSpace(h.Text), hr.text) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					diags = append(diags, Diagnostic{
+						Code:     CodePolicyMissingHeading,
+						Severity: missingHeadingSev,
+						Path:     c.Path,
+						Message:  fmt.Sprintf("missing required heading %q", hr.raw),
+					})
 				}
 			}
-			if !found {
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
-					Code:     CodePolicyMissingHeading,
-					Severity: missingHeadingSev,
+
+			// --check-orphans uses document-level inbound edges (so links from index.md count!).
+			if orphanLvl.Enabled() && len(b.DocInbound[c.Path]) == 0 {
+				diags = append(diags, Diagnostic{
+					Code:     CodePolicyOrphan,
+					Severity: orphanSev,
 					Path:     c.Path,
-					Message:  fmt.Sprintf("missing required heading %q", hr.raw),
+					Message:  "orphan concept (no bundle document links to it)",
 				})
 			}
-		}
-
-		// --check-orphans uses document-level inbound edges (so links from index.md count!).
-		if orphanLvl.Enabled() && len(b.DocInbound[c.Path]) == 0 {
-			b.Diagnostics = append(b.Diagnostics, Diagnostic{
-				Code:     CodePolicyOrphan,
-				Severity: orphanSev,
-				Path:     c.Path,
-				Message:  "orphan concept (no bundle document links to it)",
-			})
 		}
 	}
 
 	// 7. --check-index-coverage: every concept in directory D must be linked from D/index.md when present.
-	if idxLvl := rules[CodePolicyUnindexedConcept]; idxLvl.Enabled() {
-		sev := idxLvl.Severity(SeverityWarning)
-		for _, doc := range b.Docs {
-			if doc.Kind != DocIndex {
-				continue
-			}
-			idxDir := path.Dir(doc.Path)
-			if idxDir == "." {
-				idxDir = ""
-			}
-			linked := make(map[string]bool)
-			for _, e := range b.DocOutbound[doc.Path] {
-				linked[e.To] = true
-			}
-			for _, c := range b.Concepts {
-				cDir := path.Dir(c.Path)
-				if cDir == "." {
-					cDir = ""
+	// Skipped when body scanning was skipped because index links come from Markdown bodies.
+	if !b.skipBodyScan {
+		if idxLvl := rules[CodePolicyUnindexedConcept]; idxLvl.Enabled() {
+			sev := idxLvl.Severity(SeverityWarning)
+			for _, doc := range b.Docs {
+				if doc.Kind != DocIndex {
+					continue
 				}
-				if cDir == idxDir && !linked[c.Path] {
-					b.Diagnostics = append(b.Diagnostics, Diagnostic{
-						Code:     CodePolicyUnindexedConcept,
-						Severity: sev,
-						Path:     doc.Path,
-						Message:  fmt.Sprintf("index does not link concept %s", c.Path),
-					})
+				idxDir := path.Dir(doc.Path)
+				if idxDir == "." {
+					idxDir = ""
+				}
+				linked := make(map[string]bool)
+				for _, e := range b.DocOutbound[doc.Path] {
+					linked[e.To] = true
+				}
+				for _, c := range b.Concepts {
+					cDir := path.Dir(c.Path)
+					if cDir == "." {
+						cDir = ""
+					}
+					if cDir == idxDir && !linked[c.Path] {
+						diags = append(diags, Diagnostic{
+							Code:     CodePolicyUnindexedConcept,
+							Severity: sev,
+							Path:     doc.Path,
+							Message:  fmt.Sprintf("index does not link concept %s", c.Path),
+						})
+					}
 				}
 			}
 		}
@@ -925,7 +1004,9 @@ func (b *Bundle) applyPolicy() {
 
 	// 8. Apply per-rule tri-state and severity overrides across all diagnostics
 	// (including FailOnUnresolved escalations and any caller/bundle rules: overrides).
-	b.Diagnostics = applyRuleOverrides(b.Diagnostics, rules)
+	diags = applyRuleOverrides(diags, rules)
+	SortDiagnostics(diags)
+	return diags
 }
 
 func readOSFileBounded(absPath string, maxBytes int64) ([]byte, bool, error) {

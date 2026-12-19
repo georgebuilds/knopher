@@ -147,7 +147,7 @@ go get github.com/georgebuilds/knopher
 
 | Import path | Responsibility |
 | --- | --- |
-| `github.com/georgebuilds/knopher/okf` | Rooted `os.OpenRoot` bundle loader (`LoadContext`, `SkipPath`, `MaxFileBytes`), in-memory `ParseDocumentBytes`, concept and document graphs, forgiving `ResolveRef`, multi-hop `Neighbors`, `SearchDocuments`, OKF v0.3 + `x-knopher` diagnostics, and host-only `CheckExternalLinks`. |
+| `github.com/georgebuilds/knopher/okf` | Composable bundle loader (`LoadContext` via `os.OpenRoot`, `LoadFS` over `io/fs.FS`, `LoadMemory` over `map[string][]byte`, `SkipPath`, `MaxFileBytes`), in-memory `ParseDocumentBytes`, non-mutating `Revalidate`, candidate edit dry-runs (`WithFile`), read-only `Bundle` accessors, concept and document graphs, forgiving `ResolveRef`, multi-hop `Neighbors`, `SearchDocuments`, OKF v0.3 + `x-knopher` diagnostics, and host-only `CheckExternalLinks`. |
 | `github.com/georgebuilds/knopher/search` | Pure in-memory field-weighted BM25F ranker, lifecycle demotion, metadata and custom `Options.Filter` predicates, and line-anchored match snippets (`Hit.Line`). |
 | `github.com/georgebuilds/knopher/frontmatter` | Pure in-memory OKF v0.3 YAML 1.2 Core Schema parser, `Node.ToMap` / `Node.ToAny`, `QuoteString`, `FormatHeader`, and byte-preserving `SpliceScalar`. |
 | `github.com/georgebuilds/knopher/mdscan` | Pure in-memory single-pass CommonMark + GFM structural scanner (`Scan`, `GitHubSlug`, `ResolveHeading`, `LineText`, `SectionBody`). |
@@ -184,7 +184,7 @@ for _, hit := range resp.Hits {
 - **Pre-1.0 SemVer discipline:** Starting in `v0.3.0`, patch releases (`v0.3.x`) do not break exported signatures or semantics in `okf`, `search`, `frontmatter`, or `mdscan`. Any breaking API refinement before `v1.0.0` increments the minor version (`v0.4.0`) with migration notes.
 - **Zero transitive dependencies:** `go.mod` declares no `require` directives (enforced in CI via `go list -m all`). Importing Knopher never pulls third-party YAML or Markdown packages into your module graph, and all packages build with `CGO_ENABLED=0`.
 - **Rooted read-only I/O:** `okf.LoadContext` confines bundle reads via `os.OpenRoot`, caps per-file size via `LoadOptions.MaxFileBytes` (default `okf.DefaultMaxFileBytes`, 16 MiB), and never mutates files on disk. Bundle-declared `x-knopher` metadata cannot trigger reads outside the bundle root; external link validation requires an explicit host call to `okf.CheckExternalLinks`.
-- **In-memory authoring helpers only:** `frontmatter.FormatHeader`, `frontmatter.SpliceScalar`, `frontmatter.QuoteString`, and `okf.ParseDocumentBytes` operate strictly on `[]byte` in memory without importing `os`.
+- **In-memory authoring and dry-run helpers:** `frontmatter.FormatHeader`, `frontmatter.SpliceScalar`, `frontmatter.QuoteString`, `okf.ParseDocumentBytes`, `okf.LoadMemory`, `(*okf.Bundle).WithFile`, and `(*okf.Bundle).Revalidate` operate strictly in memory without mutating files on disk.
 - **Out of scope for the library:** CLI flag parsing, human terminal tables, exit codes (`internal/cli`), background file watchers, and host-specific atomic file write policies stay outside the public Go packages.
 
 ## Development

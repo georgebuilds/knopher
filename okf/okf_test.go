@@ -672,13 +672,29 @@ verified: { by: "human:alice", at: "2026-06-05t12:00:00Z" }
 		}
 	}
 
-	// 3. Test SkipBodyScan fast path.
+	// 3. Test SkipBodyScan fast path: skips Markdown body scanning and body links,
+	// while still resolving frontmatter references (such as canonical SupersededBy).
 	bFast, err := Load(bundleDir, LoadOptions{SkipBodyScan: true})
 	if err != nil {
 		t.Fatalf("SkipBodyScan load failed: %v", err)
 	}
-	if len(bFast.Concepts) == 0 || len(bFast.Edges) != 0 {
-		t.Fatalf("SkipBodyScan should load concepts without building edges")
+	if len(bFast.Concepts) == 0 {
+		t.Fatalf("SkipBodyScan should load concepts")
+	}
+	noisyFast, ok := bFast.Concept("noisy.md")
+	if !ok || noisyFast.SupersededBy != "target.md" {
+		t.Fatalf("SkipBodyScan should still resolve canonical SupersededBy; got %+v", noisyFast)
+	}
+	if len(noisyFast.Scan.Headings) != 0 || len(noisyFast.Scan.Links) != 0 {
+		t.Fatalf("SkipBodyScan must skip Markdown body scanning on concepts; got scan=%+v", noisyFast.Scan)
+	}
+	for _, e := range bFast.Edges {
+		if e.Kind == EdgeMarkdownLink || e.Kind == EdgeFootnoteRef {
+			t.Fatalf("SkipBodyScan must not emit body-link edge %+v", e)
+		}
+	}
+	if hasDiag(bFast.Diagnostics, CodeUnresolvedLink, SeverityWarning, "noisy.md") {
+		t.Fatalf("SkipBodyScan must not emit body-link unresolved diagnostics; got %#v", bFast.Diagnostics)
 	}
 }
 
