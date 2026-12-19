@@ -610,6 +610,30 @@ func MergePolicy(base, overlay Policy) Policy {
 	return out
 }
 
+func cloneStringSlice(s []string) []string {
+	if s == nil {
+		return nil
+	}
+	cp := make([]string, len(s))
+	copy(cp, s)
+	return cp
+}
+
+func clonePolicy(p Policy) Policy {
+	cp := p
+	cp.RequireRootFields = cloneStringSlice(p.RequireRootFields)
+	cp.RequireFields = cloneStringSlice(p.RequireFields)
+	cp.ForbidFields = cloneStringSlice(p.ForbidFields)
+	cp.RequireHeadings = cloneStringSlice(p.RequireHeadings)
+	if p.Rules != nil {
+		cp.Rules = make(map[string]RuleLevel, len(p.Rules))
+		for k, v := range p.Rules {
+			cp.Rules[k] = v
+		}
+	}
+	return cp
+}
+
 func appendUniqueStrings(base, extra []string) []string {
 	seen := make(map[string]bool, len(base)+len(extra))
 	var out []string

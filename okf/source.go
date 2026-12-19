@@ -2,6 +2,7 @@ package okf
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -124,13 +125,13 @@ func (s *rootDiskSource) enumerate(ctx context.Context, skipPath func(relPath st
 	for _, symPath := range symlinks {
 		info, statErr := s.root.Stat(symPath)
 		if statErr != nil {
-			target, rlErr := s.root.Readlink(symPath)
-			if rlErr == nil && isEscapingTarget(symPath, target) {
+			res := resolveConfinedSymlink(s.root.Readlink, s.root.Lstat, symPath)
+			if res.escaped {
 				inv.walkDiagnostics = append(inv.walkDiagnostics, Diagnostic{
 					Code:     CodeSymlinkEscaping,
 					Severity: SeverityWarning,
 					Path:     symPath,
-					Message:  fmt.Sprintf("symlink %q escapes bundle root", target),
+					Message:  fmt.Sprintf("symlink %q escapes bundle root", res.escapeTarget),
 				})
 			} else {
 				inv.walkDiagnostics = append(inv.walkDiagnostics, Diagnostic{
@@ -276,15 +277,46 @@ func (s *fsSource) enumerate(ctx context.Context, skipPath func(relPath string, 
 
 	for _, symPath := range symlinks {
 		if hasReadLink {
-			if target, rlErr := rlfs.ReadLink(symPath); rlErr == nil && isEscapingTarget(symPath, target) {
+			// Resolve component-by-component via Lstat + ReadLink without ever
+			// calling fs.Stat outside the bundle root (guards unconfined
+			// fs.ReadLinkFS implementations such as os.DirFS against multi-hop
+			// escapes and intermediate symlinked directories).
+			res := resolveConfinedSymlink(rlfs.ReadLink, rlfs.Lstat, symPath)
+			if res.escaped {
 				inv.walkDiagnostics = append(inv.walkDiagnostics, Diagnostic{
 					Code:     CodeSymlinkEscaping,
 					Severity: SeverityWarning,
 					Path:     symPath,
-					Message:  fmt.Sprintf("symlink %q escapes bundle root", target),
+					Message:  fmt.Sprintf("symlink %q escapes bundle root", res.escapeTarget),
 				})
 				continue
 			}
+			if res.err != nil {
+				inv.walkDiagnostics = append(inv.walkDiagnostics, Diagnostic{
+					Code:     CodeSymlinkBroken,
+					Severity: SeverityWarning,
+					Path:     symPath,
+					Message:  fmt.Sprintf("broken symlink: %v", res.err),
+				})
+				continue
+			}
+			if res.isDir {
+				inv.walkDiagnostics = append(inv.walkDiagnostics, Diagnostic{
+					Code:     CodeSymlinkDirSkipped,
+					Severity: SeverityWarning,
+					Path:     symPath,
+					Message:  "directory symlink skipped during bundle walk",
+				})
+				continue
+			}
+			if inv.files[res.canonPath] {
+				inv.symlinkToCanonical[symPath] = res.canonPath
+			} else if res.info != nil {
+				if canonPath, ok := matchSameFile(inv.files, res.info, getRegularInfo); ok {
+					inv.symlinkToCanonical[symPath] = canonPath
+				}
+			}
+			continue
 		}
 
 		info, statErr := fs.Stat(s.fsys, symPath)
@@ -308,14 +340,7 @@ func (s *fsSource) enumerate(ctx context.Context, skipPath func(relPath string, 
 			continue
 		}
 
-		var readLinkFn func(string) (string, error)
-		var lstatFn func(string) (fs.FileInfo, error)
-		if hasReadLink {
-			readLinkFn = rlfs.ReadLink
-			lstatFn = rlfs.Lstat
-		}
-		canonPath, ok := resolveCanonicalSymlink(readLinkFn, lstatFn, symPath, inv.files, info, getRegularInfo)
-		if ok {
+		if canonPath, ok := matchSameFile(inv.files, info, getRegularInfo); ok {
 			inv.symlinkToCanonical[symPath] = canonPath
 		}
 	}
@@ -381,8 +406,13 @@ func (s *memorySource) enumerate(ctx context.Context, skipPath func(relPath stri
 		}
 	}
 
-	// Reject paths that act as both a file and a directory.
+	// Reject paths that act as both a file and a directory (sorted for deterministic errors).
+	normKeys := make([]string, 0, len(normalized))
 	for fPath := range normalized {
+		normKeys = append(normKeys, fPath)
+	}
+	sort.Strings(normKeys)
+	for _, fPath := range normKeys {
 		if allDirs[fPath] {
 			return bundleInventory{}, &BundleIOError{Path: fPath, Err: fmt.Errorf("path %q conflicts with directory: %w", fPath, fs.ErrInvalid)}
 		}
@@ -546,16 +576,103 @@ func detectCaseCollisions(sortedFiles []string) []Diagnostic {
 	return diags
 }
 
-func isEscapingTarget(symPath, target string) bool {
-	if filepath.IsAbs(target) || strings.HasPrefix(target, "/") {
-		return true
+const maxSymlinkHops = 40
+
+type confinedSymlinkResult struct {
+	canonPath    string
+	info         fs.FileInfo
+	isDir        bool
+	escaped      bool
+	escapeTarget string
+	err          error
+}
+
+// resolveConfinedSymlink resolves symPath component-by-component using only
+// lstat and readLink inside the bundle root, catching multi-hop escapes,
+// intermediate symlinked directory escapes, and symlink loops without ever
+// calling fs.Stat outside the root.
+func resolveConfinedSymlink(
+	readLink func(string) (string, error),
+	lstat func(string) (fs.FileInfo, error),
+	symPath string,
+) confinedSymlinkResult {
+	var resolved []string
+	remaining := strings.Split(symPath, "/")
+	mustBeDir := false
+	hops := 0
+	lastTarget := symPath
+
+	for len(remaining) > 0 {
+		seg := remaining[0]
+		remaining = remaining[1:]
+
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(resolved) == 0 {
+				return confinedSymlinkResult{escaped: true, escapeTarget: lastTarget}
+			}
+			resolved = resolved[:len(resolved)-1]
+			continue
+		}
+
+		cand := seg
+		if len(resolved) > 0 {
+			cand = strings.Join(resolved, "/") + "/" + seg
+		}
+
+		fi, err := lstat(cand)
+		if err != nil {
+			return confinedSymlinkResult{err: err}
+		}
+
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return confinedSymlinkResult{err: errors.New("too many levels of symbolic links")}
+			}
+			target, err := readLink(cand)
+			if err != nil {
+				return confinedSymlinkResult{err: err}
+			}
+			if target == "" {
+				return confinedSymlinkResult{err: fs.ErrInvalid}
+			}
+			lastTarget = target
+			slashTarget := filepath.ToSlash(target)
+			if filepath.IsAbs(target) || strings.HasPrefix(slashTarget, "/") {
+				return confinedSymlinkResult{escaped: true, escapeTarget: target}
+			}
+			if len(remaining) == 0 && strings.HasSuffix(slashTarget, "/") {
+				mustBeDir = true
+			}
+			targetParts := strings.Split(slashTarget, "/")
+			next := make([]string, 0, len(targetParts)+len(remaining))
+			next = append(next, targetParts...)
+			next = append(next, remaining...)
+			remaining = next
+			continue
+		}
+
+		if len(remaining) > 0 && !fi.IsDir() {
+			return confinedSymlinkResult{err: fmt.Errorf("%q is not a directory: %w", cand, fs.ErrInvalid)}
+		}
+		resolved = append(resolved, seg)
+		if len(remaining) == 0 {
+			if mustBeDir && !fi.IsDir() {
+				return confinedSymlinkResult{err: fmt.Errorf("%q is not a directory: %w", cand, fs.ErrInvalid)}
+			}
+			return confinedSymlinkResult{
+				canonPath: cand,
+				info:      fi,
+				isDir:     fi.IsDir(),
+			}
+		}
 	}
-	fromDir := path.Dir(symPath)
-	if fromDir == "." {
-		fromDir = ""
-	}
-	_, escaped := resolveLexical(fromDir, filepath.ToSlash(target), false)
-	return escaped
+
+	// Resolved to a directory (for example "." or bundle root via "..").
+	return confinedSymlinkResult{isDir: true}
 }
 
 func resolveCanonicalSymlink(
@@ -567,33 +684,22 @@ func resolveCanonicalSymlink(
 	getRegularInfo func(string) (fs.FileInfo, bool),
 ) (string, bool) {
 	if readLink != nil && lstat != nil {
-		cur := symPath
-		for hops := 0; hops < 16; hops++ {
-			target, err := readLink(cur)
-			if err != nil {
-				break
-			}
-			if isEscapingTarget(cur, target) {
-				return "", false
-			}
-			fromDir := path.Dir(cur)
-			if fromDir == "." {
-				fromDir = ""
-			}
-			next, escaped := resolveLexical(fromDir, filepath.ToSlash(target), false)
-			if escaped || next == "" {
-				return "", false
-			}
-			if regularFiles[next] {
-				return next, true
-			}
-			if lfi, err := lstat(next); err == nil && lfi.Mode()&fs.ModeSymlink != 0 {
-				cur = next
-				continue
-			}
-			break
+		res := resolveConfinedSymlink(readLink, lstat, symPath)
+		if res.escaped || res.err != nil || res.isDir {
+			return "", false
+		}
+		if regularFiles[res.canonPath] {
+			return res.canonPath, true
 		}
 	}
+	return matchSameFile(regularFiles, symInfo, getRegularInfo)
+}
+
+func matchSameFile(
+	regularFiles map[string]bool,
+	symInfo fs.FileInfo,
+	getRegularInfo func(string) (fs.FileInfo, bool),
+) (string, bool) {
 	// Deterministic fallback by sorted regular file paths when SameFile matches.
 	sorted := make([]string, 0, len(regularFiles))
 	for p := range regularFiles {

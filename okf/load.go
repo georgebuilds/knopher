@@ -159,7 +159,7 @@ func loadFromSource(ctx context.Context, src bundleSource, opts LoadOptions) (*B
 		skipBodyScan:       opts.SkipBodyScan,
 		noPolicy:           opts.NoPolicy,
 		maxFileBytes:       maxFileBytes,
-		callerPolicy:       opts.Policy,
+		callerPolicy:       clonePolicy(opts.Policy),
 		walkDiags:          inv.walkDiagnostics,
 		docParseDiags:      make(map[string][]Diagnostic),
 	}
@@ -233,8 +233,8 @@ func loadRootIndex(ctx context.Context, b *Bundle, src bundleSource, opts LoadOp
 			b.DocByPath["index.md"] = rootDoc
 		}
 	}
-	b.bundlePolicy = bundlePolicy
-	b.EffectivePolicy = MergePolicy(bundlePolicy, opts.Policy)
+	b.bundlePolicy = clonePolicy(bundlePolicy)
+	b.EffectivePolicy = MergePolicy(b.bundlePolicy, b.callerPolicy)
 	return nil
 }
 
@@ -423,6 +423,9 @@ func (b *Bundle) WithFile(ctx context.Context, relPath string, content []byte) (
 		if b.Files[dir] {
 			return nil, &BundleIOError{Path: relPath, Err: fmt.Errorf("parent %q conflicts with existing file: %w", dir, fs.ErrInvalid)}
 		}
+		if _, isSym := b.SymlinkToCanonical[dir]; isSym {
+			return nil, &BundleIOError{Path: relPath, Err: fmt.Errorf("parent %q conflicts with existing file symlink: %w", dir, fs.ErrInvalid)}
+		}
 	}
 
 	raw := make([]byte, len(content))
@@ -445,7 +448,7 @@ func (b *Bundle) WithFile(ctx context.Context, relPath string, content []byte) (
 		Meta:               b.Meta,
 		VersionMode:        b.VersionMode,
 		SpecVersion:        b.SpecVersion,
-		EffectivePolicy:    b.EffectivePolicy,
+		EffectivePolicy:    clonePolicy(b.EffectivePolicy),
 		DocByPath:          make(map[string]*Document, len(b.DocByPath)+1),
 		ConceptByPath:      make(map[string]*Concept, len(b.ConceptByPath)+1),
 		Files:              make(map[string]bool, len(b.Files)+1),
@@ -454,8 +457,8 @@ func (b *Bundle) WithFile(ctx context.Context, relPath string, content []byte) (
 		skipBodyScan:       b.skipBodyScan,
 		noPolicy:           b.noPolicy,
 		maxFileBytes:       maxFileBytes,
-		bundlePolicy:       b.bundlePolicy,
-		callerPolicy:       b.callerPolicy,
+		bundlePolicy:       clonePolicy(b.bundlePolicy),
+		callerPolicy:       clonePolicy(b.callerPolicy),
 		docParseDiags:      make(map[string][]Diagnostic, len(b.docParseDiags)+1),
 	}
 

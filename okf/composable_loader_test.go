@@ -892,6 +892,200 @@ func TestBundleReadOnlyAccessorsAndConceptDocSharing(t *testing.T) {
 	}
 }
 
+// spyReadLinkFS wraps an fs.ReadLinkFS and fails the test if Stat is ever called
+// on a symlink path, proving component-by-component Lstat+ReadLink confinement.
+type spyReadLinkFS struct {
+	t        *testing.T
+	base     fs.ReadLinkFS
+	symlinks map[string]bool
+}
+
+func (s spyReadLinkFS) Open(name string) (fs.File, error) {
+	if s.symlinks[name] {
+		s.t.Errorf("unexpected Open(%q) on symlink path", name)
+	}
+	return s.base.Open(name)
+}
+
+func (s spyReadLinkFS) Stat(name string) (fs.FileInfo, error) {
+	if s.symlinks[name] {
+		s.t.Errorf("unexpected Stat(%q) on symlink path; must resolve via Lstat+ReadLink", name)
+	}
+	return fs.Stat(s.base, name)
+}
+
+func (s spyReadLinkFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	return fs.ReadDir(s.base, name)
+}
+
+func (s spyReadLinkFS) ReadLink(name string) (string, error) {
+	return s.base.ReadLink(name)
+}
+
+func (s spyReadLinkFS) Lstat(name string) (fs.FileInfo, error) {
+	return s.base.Lstat(name)
+}
+
+func TestLoadFSMultiHopAndIntermediateDirSymlinkConfinement(t *testing.T) {
+	parent := t.TempDir()
+	writeFile(t, parent, "outside.md", "---\ntype: Secret\ntitle: Outside\n---\n")
+	writeFile(t, parent, "extdir/secret.md", "---\ntype: Secret\ntitle: External Dir Secret\n---\n")
+
+	root := filepath.Join(parent, "bundle")
+	writeFile(t, root, "index.md", "---\nokf_version: \"0.3\"\ntitle: Symlink Confinement\n---\n")
+	writeFile(t, root, "sub/target.md", "---\ntype: Note\ntitle: Target\n---\nBody.\n")
+
+	links := map[string]string{
+		"escape.md":     "../outside.md",      // direct escape
+		"chain.md":      "escape.md",          // multi-hop escape -> escape.md -> ../outside.md
+		"extdir":        "../extdir",          // directory symlink escaping root
+		"sneaky.md":     "extdir/secret.md",   // intermediate symlinked directory escaping root
+		"loop-a.md":     "loop-b.md",          // symlink cycle
+		"loop-b.md":     "loop-a.md",          // symlink cycle
+		"sub-link":      "sub",                // in-bundle directory symlink
+		"via-dir.md":    "sub-link/target.md", // file symlink traversing in-bundle dir symlink
+		"sub/root-link": "..",                 // symlink resolving to bundle root dir
+	}
+	symSet := make(map[string]bool, len(links))
+	for rel, target := range links {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, full); err != nil {
+			t.Fatal(err)
+		}
+		symSet[rel] = true
+	}
+
+	dirFS, ok := os.DirFS(root).(fs.ReadLinkFS)
+	if !ok {
+		t.Fatalf("os.DirFS does not implement fs.ReadLinkFS")
+	}
+
+	bFS, err := LoadFS(context.Background(), spyReadLinkFS{
+		t:        t,
+		base:     dirFS,
+		symlinks: symSet,
+	}, LoadOptions{})
+	if err != nil {
+		t.Fatalf("LoadFS failed: %v", err)
+	}
+
+	bDisk, err := LoadContext(context.Background(), root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("LoadContext failed: %v", err)
+	}
+
+	for name, b := range map[string]*Bundle{"LoadFS": bFS, "LoadContext": bDisk} {
+		diags := b.AllDiagnostics()
+		for _, escPath := range []string{"escape.md", "chain.md", "extdir", "sneaky.md"} {
+			if !hasDiag(diags, CodeSymlinkEscaping, SeverityWarning, escPath) {
+				t.Errorf("%s: expected okf/symlink-escaping on %q, got %#v", name, escPath, diags)
+			}
+		}
+		for _, loopPath := range []string{"loop-a.md", "loop-b.md"} {
+			if !hasDiag(diags, CodeSymlinkBroken, SeverityWarning, loopPath) {
+				t.Errorf("%s: expected okf/symlink-broken on %q, got %#v", name, loopPath, diags)
+			}
+		}
+		for _, dirLink := range []string{"sub-link", "sub/root-link"} {
+			if !hasDiag(diags, CodeSymlinkDirSkipped, SeverityWarning, dirLink) {
+				t.Errorf("%s: expected okf/symlink-dir-skipped on %q, got %#v", name, dirLink, diags)
+			}
+		}
+		if got := b.CanonicalPath("via-dir.md"); got != "sub/target.md" {
+			t.Errorf("%s: CanonicalPath(via-dir.md) = %q, want sub/target.md", name, got)
+		}
+		if _, leaked := b.Concept("sneaky.md"); leaked {
+			t.Errorf("%s: sneaky.md must not load as concept", name)
+		}
+		if _, leaked := b.Concept("chain.md"); leaked {
+			t.Errorf("%s: chain.md must not load as concept", name)
+		}
+	}
+}
+
+func TestPolicyDefensiveCloningAndWithFileSymlinkParentConflict(t *testing.T) {
+	// 1. Mutating opts.Policy after LoadMemory must not corrupt b.callerPolicy or subsequent WithFile.
+	callerPol := Policy{
+		RequireFields: []string{"title"},
+		Rules: map[string]RuleLevel{
+			CodeUnresolvedLink: RuleError,
+		},
+	}
+	b, err := LoadMemory(context.Background(), map[string][]byte{
+		"index.md": []byte("---\nokf_version: \"0.3\"\ntitle: Policy Isolation\n---\n"),
+		"a.md":     []byte("---\ntype: Note\ntitle: A\n---\nSee [missing](nope.md).\n"),
+	}, LoadOptions{Policy: callerPol})
+	if err != nil {
+		t.Fatalf("LoadMemory failed: %v", err)
+	}
+
+	// Mutate caller's slices and map AFTER LoadMemory.
+	callerPol.RequireFields[0] = "description"
+	callerPol.Rules[CodeUnresolvedLink] = RuleOff
+
+	// Rebuilding index.md via WithFile merges b.bundlePolicy with b.callerPolicy;
+	// it must still see the original RequireFields=["title"] and unresolved-link=error!
+	bAfterIdx, err := b.WithFile(context.Background(), "index.md", []byte("---\nokf_version: \"0.3\"\ntitle: Updated\n---\n"))
+	if err != nil {
+		t.Fatalf("WithFile(index.md) failed: %v", err)
+	}
+	if !hasDiag(bAfterIdx.AllDiagnostics(), CodeUnresolvedLink, SeverityError, "a.md") {
+		t.Fatalf("post-Load opts.Policy mutation corrupted callerPolicy: %#v", bAfterIdx.AllDiagnostics())
+	}
+	if hasDiag(bAfterIdx.AllDiagnostics(), CodePolicyMissingField, SeverityWarning, "a.md") {
+		t.Fatalf("post-Load opts.Policy slice mutation leaked into RequireFields: %#v", bAfterIdx.AllDiagnostics())
+	}
+
+	// 2. Mutating b2.EffectivePolicy after WithFile must not corrupt parent b.EffectivePolicy.
+	b2, err := b.WithFile(context.Background(), "b.md", []byte("---\ntype: Note\ntitle: B\n---\n"))
+	if err != nil {
+		t.Fatalf("WithFile(b.md) failed: %v", err)
+	}
+	b2.EffectivePolicy.RequireFields[0] = "mutated"
+	b2.EffectivePolicy.Rules[CodeUnresolvedLink] = RuleOff
+	if b.EffectivePolicy.RequireFields[0] != "title" {
+		t.Fatalf("mutating b2.EffectivePolicy.RequireFields corrupted parent b: %v", b.EffectivePolicy.RequireFields)
+	}
+	if b.EffectivePolicy.Rules[CodeUnresolvedLink] != RuleError {
+		t.Fatalf("mutating b2.EffectivePolicy.Rules corrupted parent b: %v", b.EffectivePolicy.Rules)
+	}
+
+	// 3. Ancestor directory conflict with an existing file symlink in WithFile must fail with fs.ErrInvalid.
+	dir := t.TempDir()
+	writeFile(t, dir, "index.md", "---\nokf_version: \"0.3\"\n---\n")
+	writeFile(t, dir, "target.md", "---\ntype: Note\ntitle: Target\n---\n")
+	if err := os.Symlink("target.md", filepath.Join(dir, "alias.md")); err != nil {
+		t.Fatal(err)
+	}
+	bSym, err := LoadContext(context.Background(), dir, LoadOptions{})
+	if err != nil {
+		t.Fatalf("LoadContext failed: %v", err)
+	}
+	if _, err := bSym.WithFile(context.Background(), "alias.md/child.md", []byte("# Child\n")); !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("WithFile under file symlink parent = %v, want fs.ErrInvalid", err)
+	}
+
+	// 4. Deterministic file/dir conflict error in LoadMemory across repeated runs.
+	multiConflict := map[string][]byte{
+		"z":      []byte("file"),
+		"z/1.md": []byte("nested"),
+		"a":      []byte("file"),
+		"a/1.md": []byte("nested"),
+		"m":      []byte("file"),
+		"m/1.md": []byte("nested"),
+	}
+	for range 10 {
+		_, err := LoadMemory(context.Background(), multiConflict, LoadOptions{})
+		var bio *BundleIOError
+		if !errors.As(err, &bio) || !errors.Is(err, fs.ErrInvalid) || bio.Path != "a" {
+			t.Fatalf("expected deterministic conflict on path \"a\", got %v", err)
+		}
+	}
+}
+
 func docPaths(docs []*Document) []string {
 	out := make([]string, len(docs))
 	for i, d := range docs {
