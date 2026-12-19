@@ -198,6 +198,16 @@ type Document struct {
 	Concept        *Concept // non-nil only when Kind == DocConcept
 	ExternalLinks  []string
 	ParseErr       bool
+
+	scanned bool
+}
+
+func (d *Document) setScan(res mdscan.Result) {
+	d.Scan = res
+	d.scanned = true
+	if d.Concept != nil {
+		d.Concept.Scan = res
+	}
 }
 
 // DisplayTitle returns the concept title, or first Markdown heading, or path fallback.
@@ -217,7 +227,12 @@ func (d *Document) DisplayTitle() string {
 }
 
 // Concept is a parsed OKF concept document.
+//
+// Doc points to the owning Document. RawBytes, BodyStart, BodyStartLine,
+// Frontmatter, and Scan are preserved as v0.3.x compatibility mirrors that
+// share Doc's backing storage without duplicating slice or AST allocations.
 type Concept struct {
+	Doc                  *Document
 	Path                 string
 	ID                   string
 	Type                 string
@@ -276,6 +291,12 @@ func (c *Concept) IsCurrent() bool {
 }
 
 // Bundle holds the complete loaded state of an OKF bundle.
+//
+// New callers should prefer the read-only accessor methods (Document, Concept,
+// DocumentList, ConceptList, AllDiagnostics, OutboundEdges, InboundEdges,
+// DocOutboundEdges, DocInboundEdges, ConceptEdges, AllDocEdges, HasFile,
+// HasDir, CanonicalPath) as the v1.0-ready API surface. Exported struct fields
+// remain populated for v0.3.x compatibility.
 type Bundle struct {
 	RootDir            string
 	AsOf               time.Time
@@ -302,10 +323,169 @@ type Bundle struct {
 	DocInbound  map[string][]Edge
 
 	Diagnostics []Diagnostic
+
+	// Internal pipeline state retained to support non-mutating Revalidate and
+	// zero-disk-I/O WithFile dry-runs.
+	skipBodyScan      bool
+	noPolicy          bool
+	maxFileBytes      int64
+	bundlePolicy      Policy
+	callerPolicy      Policy
+	walkDiags         []Diagnostic
+	docParseDiags     map[string][]Diagnostic
+	policyParseDiags  []Diagnostic
+	graphDiags        []Diagnostic
+	rawDiagnostics    []Diagnostic
+	hasRawDiagnostics bool
+}
+
+// Document returns the bundle document at canonical bundle-relative slash path.
+func (b *Bundle) Document(relPath string) (*Document, bool) {
+	if b == nil {
+		return nil, false
+	}
+	doc, ok := b.DocByPath[relPath]
+	return doc, ok
+}
+
+// Concept returns the concept at canonical bundle-relative slash path.
+func (b *Bundle) Concept(relPath string) (*Concept, bool) {
+	if b == nil {
+		return nil, false
+	}
+	c, ok := b.ConceptByPath[relPath]
+	return c, ok
+}
+
+// DocumentList returns a defensive copy of all loaded documents sorted by Path.
+func (b *Bundle) DocumentList() []*Document {
+	if b == nil || len(b.Docs) == 0 {
+		return nil
+	}
+	out := make([]*Document, len(b.Docs))
+	copy(out, b.Docs)
+	return out
+}
+
+// ConceptList returns a defensive copy of all loaded concepts sorted by Path.
+func (b *Bundle) ConceptList() []*Concept {
+	if b == nil || len(b.Concepts) == 0 {
+		return nil
+	}
+	out := make([]*Concept, len(b.Concepts))
+	copy(out, b.Concepts)
+	return out
+}
+
+// AllDiagnostics returns a defensive copy of the bundle's sorted diagnostics.
+func (b *Bundle) AllDiagnostics() []Diagnostic {
+	if b == nil || len(b.Diagnostics) == 0 {
+		return nil
+	}
+	out := make([]Diagnostic, len(b.Diagnostics))
+	copy(out, b.Diagnostics)
+	return out
+}
+
+// ConceptEdges returns a defensive copy of all deduplicated concept-to-concept edges.
+func (b *Bundle) ConceptEdges() []Edge {
+	if b == nil || len(b.Edges) == 0 {
+		return nil
+	}
+	out := make([]Edge, len(b.Edges))
+	copy(out, b.Edges)
+	return out
+}
+
+// AllDocEdges returns a defensive copy of all deduplicated document-level edges.
+func (b *Bundle) AllDocEdges() []Edge {
+	if b == nil || len(b.DocEdges) == 0 {
+		return nil
+	}
+	out := make([]Edge, len(b.DocEdges))
+	copy(out, b.DocEdges)
+	return out
+}
+
+// OutboundEdges returns a defensive copy of outbound concept-to-concept edges from conceptPath.
+func (b *Bundle) OutboundEdges(conceptPath string) []Edge {
+	if b == nil || len(b.Outbound[conceptPath]) == 0 {
+		return nil
+	}
+	src := b.Outbound[conceptPath]
+	out := make([]Edge, len(src))
+	copy(out, src)
+	return out
+}
+
+// InboundEdges returns a defensive copy of inbound concept-to-concept edges pointing to conceptPath.
+func (b *Bundle) InboundEdges(conceptPath string) []Edge {
+	if b == nil || len(b.Inbound[conceptPath]) == 0 {
+		return nil
+	}
+	src := b.Inbound[conceptPath]
+	out := make([]Edge, len(src))
+	copy(out, src)
+	return out
+}
+
+// DocOutboundEdges returns a defensive copy of outbound document-level edges from docPath.
+func (b *Bundle) DocOutboundEdges(docPath string) []Edge {
+	if b == nil || len(b.DocOutbound[docPath]) == 0 {
+		return nil
+	}
+	src := b.DocOutbound[docPath]
+	out := make([]Edge, len(src))
+	copy(out, src)
+	return out
+}
+
+// DocInboundEdges returns a defensive copy of inbound document-level edges pointing to docPath.
+func (b *Bundle) DocInboundEdges(docPath string) []Edge {
+	if b == nil || len(b.DocInbound[docPath]) == 0 {
+		return nil
+	}
+	src := b.DocInbound[docPath]
+	out := make([]Edge, len(src))
+	copy(out, src)
+	return out
+}
+
+// HasFile reports whether relPath exists as a regular file in the bundle's
+// case-sensitive inventory.
+func (b *Bundle) HasFile(relPath string) bool {
+	if b == nil {
+		return false
+	}
+	return b.Files[relPath]
+}
+
+// HasDir reports whether relPath exists as a directory in the bundle's
+// case-sensitive inventory.
+func (b *Bundle) HasDir(relPath string) bool {
+	if b == nil {
+		return false
+	}
+	return b.Dirs[relPath]
+}
+
+// CanonicalPath resolves relPath through the bundle's deduplicated symlink map
+// if present, returning relPath unchanged otherwise.
+func (b *Bundle) CanonicalPath(relPath string) string {
+	if b == nil {
+		return relPath
+	}
+	if canon, ok := b.SymlinkToCanonical[relPath]; ok {
+		return canon
+	}
+	return relPath
 }
 
 // HasErrors reports whether any diagnostic has SeverityError.
 func (b *Bundle) HasErrors() bool {
+	if b == nil {
+		return false
+	}
 	for _, d := range b.Diagnostics {
 		if d.Severity == SeverityError {
 			return true
@@ -316,6 +496,9 @@ func (b *Bundle) HasErrors() bool {
 
 // DiagnosticCounts returns counts of error and warning diagnostics.
 func (b *Bundle) DiagnosticCounts() (errs, warns int) {
+	if b == nil {
+		return 0, 0
+	}
 	for _, d := range b.Diagnostics {
 		if d.Severity == SeverityError {
 			errs++
@@ -336,9 +519,17 @@ func (b *Bundle) SearchDocuments(source int) []search.Document {
 	}
 	docs := make([]search.Document, 0, len(b.Concepts))
 	for _, c := range b.Concepts {
+		raw := c.RawBytes
+		bodyStart := c.BodyStart
+		bodyStartLine := c.BodyStartLine
+		if c.Doc != nil {
+			raw = c.Doc.RawBytes
+			bodyStart = c.Doc.BodyStart
+			bodyStartLine = c.Doc.BodyStartLine
+		}
 		body := ""
-		if c.BodyStart < len(c.RawBytes) {
-			body = string(c.RawBytes[c.BodyStart:])
+		if bodyStart < len(raw) {
+			body = string(raw[bodyStart:])
 		}
 		docs = append(docs, search.Document{
 			Source:        source,
@@ -348,7 +539,7 @@ func (b *Bundle) SearchDocuments(source int) []search.Document {
 			Description:   c.Description,
 			Tags:          c.Tags,
 			Body:          body,
-			BodyStartLine: c.BodyStartLine,
+			BodyStartLine: bodyStartLine,
 			Status:        c.Status,
 			StatusKnown:   c.StatusKnown,
 			Stale:         c.Stale,

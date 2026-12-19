@@ -4,12 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"math"
 	"os"
 	"path"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -23,8 +20,15 @@ import (
 
 // LoadOptions configures bundle loading and optional policy evaluation.
 type LoadOptions struct {
-	AsOf         time.Time
-	Workers      int
+	AsOf    time.Time
+	Workers int
+	// SkipBodyScan skips Markdown body scanning (mdscan.Scan), body-link and
+	// fragment validation, and body-dependent editorial policies
+	// (policy/missing-heading, policy/orphan, policy/unindexed-concept).
+	//
+	// Frontmatter reference resolution (including canonical Concept.SupersededBy
+	// and cycle detection) and frontmatter/staleness/per-rule policy checks
+	// still run when SkipBodyScan is true.
 	SkipBodyScan bool
 	// MaxFileBytes caps the byte size of each Markdown file read during load.
 	// Zero uses DefaultMaxFileBytes (16 MiB); negative values disable the cap.
@@ -54,10 +58,69 @@ func Load(rootDir string, opts LoadOptions) (*Bundle, error) {
 }
 
 // LoadContext walks, parses, indexes, and validates an OKF bundle rooted at
-// rootDir, checking ctx cancellation during directory traversal and worker
-// execution. Fatal root I/O errors return *BundleIOError; cancellation returns
-// ctx.Err().
+// rootDir via os.OpenRoot, checking ctx cancellation during directory traversal
+// and worker execution. Fatal root I/O errors return *BundleIOError;
+// cancellation returns ctx.Err().
 func LoadContext(ctx context.Context, rootDir string, opts LoadOptions) (*Bundle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, &BundleIOError{Path: rootDir, Err: err}
+	}
+	defer root.Close()
+
+	return loadFromSource(ctx, &rootDiskSource{
+		rootDir: rootDir,
+		root:    root,
+	}, opts)
+}
+
+// LoadFS walks, parses, indexes, and validates an OKF bundle from any io/fs.FS
+// (such as embed.FS, os.DirFS, testing/fstest.MapFS, or archive/zip.Reader).
+// It enforces ctx cancellation, MaxFileBytes, dot-prefix exclusion (OKF §3.2),
+// SkipPath, case-sensitive path inventory, and policy evaluation identically to
+// LoadContext. Fatal root I/O errors return *BundleIOError; cancellation
+// returns ctx.Err().
+func LoadFS(ctx context.Context, fsys fs.FS, opts LoadOptions) (*Bundle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return loadFromSource(ctx, &fsSource{fsys: fsys}, opts)
+}
+
+// LoadMemory parses, indexes, and validates an OKF bundle directly from an
+// in-memory map of bundle-relative slash paths to file contents without touching
+// the filesystem. File byte slices are copied defensively so caller mutations
+// after LoadMemory cannot affect the returned Bundle. It enforces ctx
+// cancellation, MaxFileBytes, dot-prefix exclusion (OKF §3.2), SkipPath,
+// case-sensitive path inventory, and policy evaluation.
+func LoadMemory(ctx context.Context, files map[string][]byte, opts LoadOptions) (*Bundle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return loadFromSource(ctx, &memorySource{rawFiles: files}, opts)
+}
+
+// loadFromSource executes the six composable bundle loading phases:
+// (a) source enumeration & bounded reads,
+// (b) root index.md & policy parsing,
+// (c) parallel document frontmatter/concept parsing,
+// (d) frontmatter reference resolution & superseded_by cycle detection,
+// (e) optional Markdown body scanning & body-link graph validation, and
+// (f) policy evaluation & per-rule severity overrides.
+func loadFromSource(ctx context.Context, src bundleSource, opts LoadOptions) (*Bundle, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -76,202 +139,120 @@ func LoadContext(ctx context.Context, rootDir string, opts LoadOptions) (*Bundle
 		maxFileBytes = DefaultMaxFileBytes
 	}
 
-	root, err := os.OpenRoot(rootDir)
+	// Phase (a): Enumerate source inventory (case-sensitive files, dirs, symlinks).
+	inv, err := src.enumerate(ctx, opts.SkipPath)
 	if err != nil {
-		return nil, &BundleIOError{Path: rootDir, Err: err}
+		return nil, err
 	}
-	defer root.Close()
 
 	defaultSpecVer := ParseSpecVersion("")
 	b := &Bundle{
-		RootDir:            rootDir,
+		RootDir:            inv.rootDir,
 		AsOf:               opts.AsOf,
 		VersionMode:        defaultSpecVer.Mode(),
 		SpecVersion:        defaultSpecVer,
 		DocByPath:          make(map[string]*Document),
 		ConceptByPath:      make(map[string]*Concept),
-		Files:              make(map[string]bool),
-		Dirs:               make(map[string]bool),
-		SymlinkToCanonical: make(map[string]string),
+		Files:              inv.files,
+		Dirs:               inv.dirs,
+		SymlinkToCanonical: inv.symlinkToCanonical,
+		skipBodyScan:       opts.SkipBodyScan,
+		noPolicy:           opts.NoPolicy,
+		maxFileBytes:       maxFileBytes,
+		callerPolicy:       opts.Policy,
+		walkDiags:          inv.walkDiagnostics,
+		docParseDiags:      make(map[string][]Diagnostic),
 	}
 
-	// Phase 1: Walk bundle tree using root.FS(), building a case-sensitive inventory.
-	var regularFiles []string
-	var symlinks []string
-
-	walkErr := fs.WalkDir(root.FS(), ".", func(relPath string, d fs.DirEntry, err error) error {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if err != nil {
-			if relPath == "." {
-				return err
-			}
-			b.Diagnostics = append(b.Diagnostics, Diagnostic{
-				Code:     CodeIOError,
-				Severity: SeverityError,
-				Path:     relPath,
-				Message:  fmt.Sprintf("cannot read directory entry: %v", err),
-			})
-			return nil
-		}
-		if relPath == "." {
-			return nil
-		}
-
-		name := d.Name()
-		// OKF §3.2 rule 4: Files and directories whose names start with '.' are not part of the bundle.
-		if strings.HasPrefix(name, ".") {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-
-		if opts.SkipPath != nil && opts.SkipPath(relPath, d.IsDir()) {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-
-		typ := d.Type()
-		if typ&fs.ModeSymlink != 0 {
-			symlinks = append(symlinks, relPath)
-			return nil
-		}
-		if d.IsDir() {
-			b.Dirs[relPath] = true
-			return nil
-		}
-		if typ.IsRegular() {
-			b.Files[relPath] = true
-			regularFiles = append(regularFiles, relPath)
-		}
-		return nil
-	})
-	if walkErr != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		return nil, &BundleIOError{Path: rootDir, Err: walkErr}
-	}
-	if err := ctx.Err(); err != nil {
+	// Phase (b): Load root index.md (if present) for okf_version, bundle metadata, and x-knopher policy.
+	if err := loadRootIndex(ctx, b, src, opts, maxFileBytes); err != nil {
 		return nil, err
 	}
 
-	sort.Strings(regularFiles)
-	sort.Strings(symlinks)
-
-	// Detect case collisions (possible on case-sensitive filesystems; warned per OKF §6).
-	lowerSeen := make(map[string]string, len(regularFiles))
-	for _, p := range regularFiles {
-		lp := strings.ToLower(p)
-		if first, dup := lowerSeen[lp]; dup {
-			b.Diagnostics = append(b.Diagnostics, Diagnostic{
-				Code:     CodeCaseCollision,
-				Severity: SeverityWarning,
-				Path:     p,
-				Message:  fmt.Sprintf("path differs from %q only by case", first),
-			})
-		} else {
-			lowerSeen[lp] = p
-		}
-	}
-
-	// Resolve symlinks safely via os.Root.
-	regularInfoCache := make(map[string]os.FileInfo)
-	getRegularInfo := func(p string) (os.FileInfo, bool) {
-		if fi, ok := regularInfoCache[p]; ok {
-			return fi, true
-		}
-		fi, err := root.Lstat(p)
-		if err != nil {
-			return nil, false
-		}
-		regularInfoCache[p] = fi
-		return fi, true
-	}
-
-	for _, symPath := range symlinks {
-		info, statErr := root.Stat(symPath)
-		if statErr != nil {
-			target, rlErr := root.Readlink(symPath)
-			if rlErr == nil && isEscapingTarget(symPath, target) {
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
-					Code:     CodeSymlinkEscaping,
-					Severity: SeverityWarning,
-					Path:     symPath,
-					Message:  fmt.Sprintf("symlink %q escapes bundle root", target),
-				})
-			} else {
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
-					Code:     CodeSymlinkBroken,
-					Severity: SeverityWarning,
-					Path:     symPath,
-					Message:  fmt.Sprintf("broken symlink: %v", statErr),
-				})
-			}
-			continue
-		}
-
-		if info.IsDir() {
-			b.Diagnostics = append(b.Diagnostics, Diagnostic{
-				Code:     CodeSymlinkDirSkipped,
-				Severity: SeverityWarning,
-				Path:     symPath,
-				Message:  "directory symlink skipped during bundle walk",
-			})
-			continue
-		}
-
-		canonPath, ok := resolveCanonicalSymlink(root, symPath, b.Files, info, getRegularInfo)
-		if ok {
-			b.SymlinkToCanonical[symPath] = canonPath
-		}
-	}
-
-	// Phase 2: Load root index.md first (if present) to determine okf_version, bundle metadata, and x-knopher policy.
-	if err := ctx.Err(); err != nil {
+	// Phase (c): Fan out bounded reads and frontmatter/concept parsing across workers.
+	if err := parseBundleDocuments(ctx, b, src, inv.regularFiles, opts, maxFileBytes); err != nil {
 		return nil, err
+	}
+
+	// Phase (d): Resolve frontmatter references (including canonical SupersededBy and cycles).
+	eg := newEdgeGraph()
+	b.resolveFrontmatterRefs(eg)
+
+	// Phase (e): Optional parallel Markdown body scanning & body-link graph validation.
+	if !opts.SkipBodyScan {
+		if err := scanBundleBodies(ctx, b, opts.Workers); err != nil {
+			return nil, err
+		}
+		b.validateBodyLinks(eg)
+	}
+
+	b.finalizeEdges()
+	b.assembleRawDiagnostics()
+
+	// Phase (f): Policy evaluation and per-rule tri-state overrides.
+	b.applyPolicy()
+	return b, nil
+}
+
+func loadRootIndex(ctx context.Context, b *Bundle, src bundleSource, opts LoadOptions, maxFileBytes int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	var bundlePolicy Policy
 	if b.Files["index.md"] {
-		raw, tooLarge, err := readFileBounded(root, "index.md", maxFileBytes)
+		raw, tooLarge, err := src.readFile("index.md", maxFileBytes)
 		if tooLarge {
-			b.Diagnostics = append(b.Diagnostics, Diagnostic{
+			b.docParseDiags["index.md"] = []Diagnostic{{
 				Code:     CodeFileTooLarge,
 				Severity: SeverityError,
 				Path:     "index.md",
 				Line:     1,
 				Message:  fmt.Sprintf("file exceeds maximum size limit of %d bytes", maxFileBytes),
-			})
+			}}
 		} else if err != nil {
-			b.Diagnostics = append(b.Diagnostics, Diagnostic{
+			b.docParseDiags["index.md"] = []Diagnostic{{
 				Code:     CodeIOError,
 				Severity: SeverityError,
 				Path:     "index.md",
 				Message:  fmt.Sprintf("cannot read index.md: %v", err),
-			})
+			}}
 		} else {
 			rootDoc, meta, specVer, rootDiags := parseRootIndexBytes(raw, false)
 			b.Meta = meta
 			b.SpecVersion = specVer
 			b.VersionMode = specVer.Mode()
-			b.Diagnostics = append(b.Diagnostics, rootDiags...)
+			if len(rootDiags) > 0 {
+				b.docParseDiags["index.md"] = rootDiags
+			}
 			if !opts.NoPolicy && rootDoc.HasFrontmatter && rootDoc.Frontmatter != nil {
 				var policyDiags []Diagnostic
 				bundlePolicy, policyDiags = ParsePolicy(rootDoc)
-				b.Diagnostics = append(b.Diagnostics, policyDiags...)
+				b.policyParseDiags = policyDiags
 			}
 			b.Docs = append(b.Docs, rootDoc)
 			b.DocByPath["index.md"] = rootDoc
 		}
 	}
-
+	b.bundlePolicy = bundlePolicy
 	b.EffectivePolicy = MergePolicy(bundlePolicy, opts.Policy)
+	return nil
+}
 
-	// Phase 3: Fan out reading and parsing of all remaining .md files across a bounded worker pool.
+func resolveWorkerCount(requested, itemCount int) int {
+	workers := requested
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	if workers > itemCount {
+		workers = itemCount
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	return workers
+}
+
+func parseBundleDocuments(ctx context.Context, b *Bundle, src bundleSource, regularFiles []string, opts LoadOptions, maxFileBytes int64) error {
 	var mdFiles []string
 	for _, p := range regularFiles {
 		if strings.HasSuffix(p, ".md") && p != "index.md" {
@@ -280,23 +261,14 @@ func LoadContext(ctx context.Context, rootDir string, opts LoadOptions) (*Bundle
 	}
 
 	type fileResult struct {
+		path        string
 		doc         *Document
 		diagnostics []Diagnostic
 	}
 	results := make([]fileResult, len(mdFiles))
 
-	workers := opts.Workers
-	if workers <= 0 {
-		workers = runtime.GOMAXPROCS(0)
-	}
-	if workers > len(mdFiles) {
-		workers = len(mdFiles)
-	}
-	if workers < 1 {
-		workers = 1
-	}
-
 	if len(mdFiles) > 0 {
+		workers := resolveWorkerCount(opts.Workers, len(mdFiles))
 		var nextIdx atomic.Int64
 		var wg sync.WaitGroup
 		for range workers {
@@ -310,20 +282,22 @@ func LoadContext(ctx context.Context, rootDir string, opts LoadOptions) (*Bundle
 						return
 					}
 					p := mdFiles[idx]
-					doc, diags := parseMarkdownFile(root, p, b.SpecVersion, b.AsOf, opts.SkipBodyScan, maxFileBytes)
-					results[idx] = fileResult{doc: doc, diagnostics: diags}
+					// Always defer body scanning of non-index documents to Phase (e)
+					// so Phase (c) stays purely frontmatter/concept parsing.
+					doc, diags := parseMarkdownFromSource(src, p, b.SpecVersion, b.AsOf, true, maxFileBytes)
+					results[idx] = fileResult{path: p, doc: doc, diagnostics: diags}
 				}
 			})
 		}
 		wg.Wait()
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 	}
 
 	for _, r := range results {
 		if len(r.diagnostics) > 0 {
-			b.Diagnostics = append(b.Diagnostics, r.diagnostics...)
+			b.docParseDiags[r.path] = append(b.docParseDiags[r.path], r.diagnostics...)
 		}
 		if r.doc != nil {
 			b.Docs = append(b.Docs, r.doc)
@@ -338,168 +312,322 @@ func LoadContext(ctx context.Context, rootDir string, opts LoadOptions) (*Bundle
 	sort.Slice(b.Docs, func(i, j int) bool { return b.Docs[i].Path < b.Docs[j].Path })
 	sort.Slice(b.Concepts, func(i, j int) bool { return b.Concepts[i].Path < b.Concepts[j].Path })
 
+	return ctx.Err()
+}
+
+func scanBundleBodies(ctx context.Context, b *Bundle, requestedWorkers int) error {
+	var toScan []*Document
+	for _, doc := range b.Docs {
+		if !doc.scanned {
+			toScan = append(toScan, doc)
+		}
+	}
+	if len(toScan) == 0 {
+		return ctx.Err()
+	}
+
+	scanDiags := make([][]Diagnostic, len(toScan))
+	workers := resolveWorkerCount(requestedWorkers, len(toScan))
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(toScan) {
+					return
+				}
+				scanDiags[idx] = scanDocumentBody(toScan[idx])
+			}
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	for i, diags := range scanDiags {
+		if len(diags) > 0 {
+			p := toScan[i].Path
+			b.docParseDiags[p] = append(b.docParseDiags[p], diags...)
+		}
+	}
+	return nil
+}
+
+func (b *Bundle) assembleRawDiagnostics() {
+	sortedFiles := make([]string, 0, len(b.Files))
+	for p := range b.Files {
+		sortedFiles = append(sortedFiles, p)
+	}
+	sort.Strings(sortedFiles)
+	caseDiags := detectCaseCollisions(sortedFiles)
+
+	docDiagKeys := make([]string, 0, len(b.docParseDiags))
+	for p := range b.docParseDiags {
+		docDiagKeys = append(docDiagKeys, p)
+	}
+	sort.Strings(docDiagKeys)
+
+	total := len(b.walkDiags) + len(caseDiags) + len(b.policyParseDiags) + len(b.graphDiags)
+	for _, k := range docDiagKeys {
+		total += len(b.docParseDiags[k])
+	}
+
+	raw := make([]Diagnostic, 0, total)
+	raw = append(raw, b.walkDiags...)
+	raw = append(raw, caseDiags...)
+	for _, k := range docDiagKeys {
+		raw = append(raw, b.docParseDiags[k]...)
+	}
+	raw = append(raw, b.policyParseDiags...)
+	raw = append(raw, b.graphDiags...)
+
+	b.rawDiagnostics = raw
+	b.hasRawDiagnostics = true
+}
+
+// WithFile returns a new Bundle with relPath added or replaced in memory by
+// content, re-running link graph resolution, fragment validation, and policy
+// evaluation without touching disk or mutating b.
+//
+// Embedded hosts can use WithFile to dry-run validation on candidate edits
+// (for example after frontmatter.SpliceScalar) before persisting changes to
+// disk. Unchanged documents reuse their parsed AST and Markdown scan results
+// without re-reading disk or re-scanning unchanged bodies.
+func (b *Bundle) WithFile(ctx context.Context, relPath string, content []byte) (*Bundle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if b == nil {
+		return nil, &BundleIOError{Path: relPath, Err: fs.ErrInvalid}
+	}
+
+	normPath, isDot, err := normalizeMemoryPath(relPath)
+	if err != nil {
+		return nil, &BundleIOError{Path: relPath, Err: err}
+	}
+	if isDot {
+		return nil, &BundleIOError{Path: relPath, Err: fmt.Errorf("dot-prefixed path %q is excluded from OKF bundles: %w", relPath, fs.ErrInvalid)}
+	}
+	if b.Dirs[normPath] {
+		return nil, &BundleIOError{Path: relPath, Err: fmt.Errorf("path %q conflicts with existing directory: %w", normPath, fs.ErrInvalid)}
+	}
+	for dir := path.Dir(normPath); dir != "." && dir != ""; dir = path.Dir(dir) {
+		if b.Files[dir] {
+			return nil, &BundleIOError{Path: relPath, Err: fmt.Errorf("parent %q conflicts with existing file: %w", dir, fs.ErrInvalid)}
+		}
+	}
+
+	raw := make([]byte, len(content))
+	copy(raw, content)
+
+	asOf := b.AsOf
+	if asOf.IsZero() {
+		asOf = time.Now().UTC()
+	} else {
+		asOf = asOf.UTC()
+	}
+	maxFileBytes := b.maxFileBytes
+	if maxFileBytes == 0 {
+		maxFileBytes = DefaultMaxFileBytes
+	}
+
+	b2 := &Bundle{
+		RootDir:            b.RootDir,
+		AsOf:               asOf,
+		Meta:               b.Meta,
+		VersionMode:        b.VersionMode,
+		SpecVersion:        b.SpecVersion,
+		EffectivePolicy:    b.EffectivePolicy,
+		DocByPath:          make(map[string]*Document, len(b.DocByPath)+1),
+		ConceptByPath:      make(map[string]*Concept, len(b.ConceptByPath)+1),
+		Files:              make(map[string]bool, len(b.Files)+1),
+		Dirs:               make(map[string]bool, len(b.Dirs)+1),
+		SymlinkToCanonical: make(map[string]string, len(b.SymlinkToCanonical)),
+		skipBodyScan:       b.skipBodyScan,
+		noPolicy:           b.noPolicy,
+		maxFileBytes:       maxFileBytes,
+		bundlePolicy:       b.bundlePolicy,
+		callerPolicy:       b.callerPolicy,
+		docParseDiags:      make(map[string][]Diagnostic, len(b.docParseDiags)+1),
+	}
+
+	for f := range b.Files {
+		b2.Files[f] = true
+	}
+	b2.Files[normPath] = true
+
+	for d := range b.Dirs {
+		b2.Dirs[d] = true
+	}
+	for dir := path.Dir(normPath); dir != "." && dir != ""; dir = path.Dir(dir) {
+		b2.Dirs[dir] = true
+	}
+
+	for sym, canon := range b.SymlinkToCanonical {
+		if sym != normPath {
+			b2.SymlinkToCanonical[sym] = canon
+		}
+	}
+
+	for _, d := range b.walkDiags {
+		if d.Path == normPath && (d.Code == CodeSymlinkBroken || d.Code == CodeSymlinkEscaping || d.Code == CodeSymlinkDirSkipped) {
+			continue
+		}
+		b2.walkDiags = append(b2.walkDiags, d)
+	}
+
+	for p, diags := range b.docParseDiags {
+		if p == normPath {
+			continue
+		}
+		cp := make([]Diagnostic, len(diags))
+		copy(cp, diags)
+		b2.docParseDiags[p] = cp
+	}
+	if len(b.policyParseDiags) > 0 {
+		b2.policyParseDiags = make([]Diagnostic, len(b.policyParseDiags))
+		copy(b2.policyParseDiags, b.policyParseDiags)
+	}
+
+	tooLarge := maxFileBytes > 0 && int64(len(raw)) > maxFileBytes
+
+	if normPath == "index.md" {
+		if tooLarge {
+			b2.docParseDiags["index.md"] = []Diagnostic{{
+				Code:     CodeFileTooLarge,
+				Severity: SeverityError,
+				Path:     "index.md",
+				Line:     1,
+				Message:  fmt.Sprintf("file exceeds maximum size limit of %d bytes", maxFileBytes),
+			}}
+			defaultSpec := ParseSpecVersion("")
+			b2.Meta = BundleMeta{}
+			b2.SpecVersion = defaultSpec
+			b2.VersionMode = defaultSpec.Mode()
+			b2.bundlePolicy = Policy{}
+			b2.policyParseDiags = nil
+			b2.EffectivePolicy = MergePolicy(Policy{}, b2.callerPolicy)
+		} else {
+			rootDoc, meta, specVer, rootDiags := parseRootIndexBytes(raw, false)
+			b2.Meta = meta
+			b2.SpecVersion = specVer
+			b2.VersionMode = specVer.Mode()
+			if len(rootDiags) > 0 {
+				b2.docParseDiags["index.md"] = rootDiags
+			}
+			var bundlePolicy Policy
+			b2.policyParseDiags = nil
+			if !b2.noPolicy && rootDoc.HasFrontmatter && rootDoc.Frontmatter != nil {
+				var policyDiags []Diagnostic
+				bundlePolicy, policyDiags = ParsePolicy(rootDoc)
+				b2.policyParseDiags = policyDiags
+			}
+			b2.bundlePolicy = bundlePolicy
+			b2.EffectivePolicy = MergePolicy(bundlePolicy, b2.callerPolicy)
+			b2.DocByPath["index.md"] = rootDoc
+		}
+	}
+
+	// Clone all unchanged documents (or re-parse from RawBytes if index.md changed SpecVersion).
+	reparseAll := normPath == "index.md" && b2.SpecVersion != b.SpecVersion
+	for _, origDoc := range b.Docs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if origDoc.Path == normPath {
+			continue
+		}
+		var doc *Document
+		if reparseAll {
+			var diags []Diagnostic
+			doc, diags = parseDocumentBytes(origDoc.Path, origDoc.RawBytes, b2.SpecVersion, b2.AsOf, b2.skipBodyScan)
+			if len(diags) > 0 {
+				b2.docParseDiags[origDoc.Path] = diags
+			} else {
+				delete(b2.docParseDiags, origDoc.Path)
+			}
+		} else {
+			doc = cloneDocumentForGraph(origDoc)
+		}
+		b2.DocByPath[doc.Path] = doc
+		if doc.Concept != nil {
+			b2.ConceptByPath[doc.Concept.Path] = doc.Concept
+		}
+	}
+
+	// Parse the candidate non-root Markdown file (non-Markdown files only update Files/Dirs).
+	if normPath != "index.md" && strings.HasSuffix(normPath, ".md") {
+		if tooLarge {
+			b2.docParseDiags[normPath] = []Diagnostic{{
+				Code:     CodeFileTooLarge,
+				Severity: SeverityError,
+				Path:     normPath,
+				Line:     1,
+				Message:  fmt.Sprintf("file exceeds maximum size limit of %d bytes", maxFileBytes),
+			}}
+		} else {
+			newDoc, newDiags := parseDocumentBytes(normPath, raw, b2.SpecVersion, b2.AsOf, b2.skipBodyScan)
+			if len(newDiags) > 0 {
+				b2.docParseDiags[normPath] = newDiags
+			}
+			b2.DocByPath[newDoc.Path] = newDoc
+			if newDoc.Concept != nil {
+				b2.ConceptByPath[newDoc.Concept.Path] = newDoc.Concept
+			}
+		}
+	}
+
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	// Phase 4: Build document + concept edge graphs and evaluate opt-in policy checks.
-	if !opts.SkipBodyScan {
-		b.buildGraphAndValidateLinks()
-		b.applyPolicy()
+	b2.Docs = make([]*Document, 0, len(b2.DocByPath))
+	for _, d := range b2.DocByPath {
+		b2.Docs = append(b2.Docs, d)
 	}
+	sort.Slice(b2.Docs, func(i, j int) bool { return b2.Docs[i].Path < b2.Docs[j].Path })
 
-	SortDiagnostics(b.Diagnostics)
-	return b, nil
+	b2.Concepts = make([]*Concept, 0, len(b2.ConceptByPath))
+	for _, c := range b2.ConceptByPath {
+		b2.Concepts = append(b2.Concepts, c)
+	}
+	sort.Slice(b2.Concepts, func(i, j int) bool { return b2.Concepts[i].Path < b2.Concepts[j].Path })
+
+	eg := newEdgeGraph()
+	b2.resolveFrontmatterRefs(eg)
+	if !b2.skipBodyScan {
+		b2.validateBodyLinks(eg)
+	}
+	b2.finalizeEdges()
+	b2.assembleRawDiagnostics()
+	b2.applyPolicy()
+	return b2, nil
 }
 
-func isEscapingTarget(symPath, target string) bool {
-	if filepath.IsAbs(target) || strings.HasPrefix(target, "/") {
-		return true
+// cloneDocumentForGraph makes a lightweight copy of doc (and its Concept if
+// present), resetting only graph-derived fields (ExternalLinks, SupersededBy,
+// ComputationPath, Attestable) while sharing immutable RawBytes, Frontmatter,
+// and Scan storage.
+func cloneDocumentForGraph(orig *Document) *Document {
+	docCopy := *orig
+	docCopy.ExternalLinks = nil
+	if orig.Concept != nil {
+		cCopy := *orig.Concept
+		cCopy.Doc = &docCopy
+		cCopy.SupersededBy = ""
+		cCopy.ComputationPath = ""
+		cCopy.Attestable = false
+		docCopy.Concept = &cCopy
 	}
-	fromDir := path.Dir(symPath)
-	if fromDir == "." {
-		fromDir = ""
-	}
-	_, escaped := resolveLexical(fromDir, filepath.ToSlash(target), false)
-	return escaped
-}
-
-func resolveCanonicalSymlink(
-	root *os.Root,
-	symPath string,
-	regularFiles map[string]bool,
-	symInfo os.FileInfo,
-	getRegularInfo func(string) (os.FileInfo, bool),
-) (string, bool) {
-	cur := symPath
-	for hops := 0; hops < 16; hops++ {
-		target, err := root.Readlink(cur)
-		if err != nil {
-			break
-		}
-		if isEscapingTarget(cur, target) {
-			return "", false
-		}
-		fromDir := path.Dir(cur)
-		if fromDir == "." {
-			fromDir = ""
-		}
-		next, escaped := resolveLexical(fromDir, filepath.ToSlash(target), false)
-		if escaped || next == "" {
-			return "", false
-		}
-		if regularFiles[next] {
-			return next, true
-		}
-		if lfi, err := root.Lstat(next); err == nil && lfi.Mode()&os.ModeSymlink != 0 {
-			cur = next
-			continue
-		}
-		break
-	}
-	for p := range regularFiles {
-		if fi, ok := getRegularInfo(p); ok && os.SameFile(symInfo, fi) {
-			return p, true
-		}
-	}
-	return "", false
-}
-
-func readFileBounded(root *os.Root, relPath string, maxBytes int64) ([]byte, bool, error) {
-	f, err := root.Open(relPath)
-	if err != nil {
-		return nil, false, err
-	}
-	defer f.Close()
-	return readBounded(f, maxBytes)
-}
-
-func readBounded(f *os.File, maxBytes int64) ([]byte, bool, error) {
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, false, err
-	}
-	if maxBytes > 0 && fi.Size() > maxBytes {
-		return nil, true, nil
-	}
-
-	if maxBytes <= 0 {
-		raw, err := io.ReadAll(f)
-		return raw, false, err
-	}
-
-	// Compute an overflow-safe upper cap in int (at most maxBytes+1 so we can
-	// detect a file growing past maxBytes without unbounded allocation, clamped
-	// to math.MaxInt for 32-bit platforms and maxBytes == math.MaxInt64).
-	var maxCap int
-	if maxBytes >= int64(math.MaxInt) {
-		maxCap = math.MaxInt
-	} else {
-		maxCap = int(maxBytes) + 1
-	}
-
-	// Read directly into a single preallocated buffer (matching os.ReadFile),
-	// capping growth at maxCap so files that grow concurrently cannot trigger
-	// unbounded allocations.
-	size := fi.Size()
-	var initCap int
-	switch {
-	case size <= 0:
-		initCap = 512
-	case size >= int64(maxCap):
-		initCap = maxCap
-	default:
-		initCap = int(size) + 1
-	}
-	if initCap < 512 {
-		initCap = 512
-	}
-	if initCap > maxCap {
-		initCap = maxCap
-	}
-
-	buf := make([]byte, 0, initCap)
-	for {
-		if len(buf) == cap(buf) {
-			if int64(len(buf)) > maxBytes {
-				return nil, true, nil
-			}
-			if cap(buf) >= maxCap {
-				var probe [1]byte
-				n, rerr := f.Read(probe[:])
-				if n > 0 {
-					return nil, true, nil
-				}
-				if rerr == io.EOF {
-					return buf, false, nil
-				}
-				if rerr != nil {
-					return nil, false, rerr
-				}
-				continue
-			}
-			var nextCap int
-			if cap(buf) > maxCap/2 {
-				nextCap = maxCap
-			} else {
-				nextCap = cap(buf) * 2
-			}
-			grown := make([]byte, len(buf), nextCap)
-			copy(grown, buf)
-			buf = grown
-		}
-		n, rerr := f.Read(buf[len(buf):cap(buf)])
-		buf = buf[:len(buf)+n]
-		if int64(len(buf)) > maxBytes {
-			return nil, true, nil
-		}
-		if rerr == io.EOF {
-			return buf, false, nil
-		}
-		if rerr != nil {
-			return nil, false, rerr
-		}
-	}
+	return &docCopy
 }
 
 func parseRootIndexBytes(raw []byte, skipBodyScan bool) (*Document, BundleMeta, SpecVersion, []Diagnostic) {
@@ -516,7 +644,7 @@ func parseRootIndexBytes(raw []byte, skipBodyScan bool) (*Document, BundleMeta, 
 		rootDoc.ParseErr = true
 		diags = append(diags, diagnosticFromParseErr("index.md", fmErr))
 		if !skipBodyScan {
-			rootDoc.Scan = mdscan.Scan(raw, 0, 1)
+			rootDoc.setScan(mdscan.Scan(raw, 0, 1))
 		}
 		return rootDoc, meta, specVer, diags
 	}
@@ -525,7 +653,7 @@ func parseRootIndexBytes(raw []byte, skipBodyScan bool) (*Document, BundleMeta, 
 	rootDoc.BodyStart = fmDoc.BodyStart
 	rootDoc.BodyStartLine = fmDoc.BodyStartLine
 	if !skipBodyScan {
-		rootDoc.Scan = mdscan.Scan(raw, fmDoc.BodyStart, fmDoc.BodyStartLine)
+		rootDoc.setScan(mdscan.Scan(raw, fmDoc.BodyStart, fmDoc.BodyStartLine))
 	}
 	if fmDoc.HasFrontmatter && fmDoc.Root != nil {
 		var metaDiags []Diagnostic
@@ -572,8 +700,8 @@ func ParseDocumentBytes(relPath string, raw []byte, opts ParseOptions) (*Documen
 	return doc, diags
 }
 
-func parseMarkdownFile(root *os.Root, relPath string, specVer SpecVersion, asOf time.Time, skipBodyScan bool, maxFileBytes int64) (*Document, []Diagnostic) {
-	raw, tooLarge, err := readFileBounded(root, relPath, maxFileBytes)
+func parseMarkdownFromSource(src bundleSource, relPath string, specVer SpecVersion, asOf time.Time, skipBodyScan bool, maxFileBytes int64) (*Document, []Diagnostic) {
+	raw, tooLarge, err := src.readFile(relPath, maxFileBytes)
 	if tooLarge {
 		return nil, []Diagnostic{{
 			Code:     CodeFileTooLarge,
@@ -595,7 +723,6 @@ func parseMarkdownFile(root *os.Root, relPath string, specVer SpecVersion, asOf 
 }
 
 func parseDocumentBytes(relPath string, raw []byte, specVer SpecVersion, asOf time.Time, skipBodyScan bool) (*Document, []Diagnostic) {
-
 	base := path.Base(relPath)
 	fmDoc, fmErr := frontmatter.Parse(raw)
 
@@ -617,7 +744,7 @@ func parseDocumentBytes(relPath string, raw []byte, specVer SpecVersion, asOf ti
 				Message:  "log.md must not have frontmatter",
 			})
 			if !skipBodyScan {
-				doc.Scan = mdscan.Scan(raw, 0, 1)
+				diags = append(diags, scanDocumentBody(doc)...)
 			}
 			return doc, diags
 		}
@@ -635,33 +762,7 @@ func parseDocumentBytes(relPath string, raw []byte, specVer SpecVersion, asOf ti
 			})
 		}
 		if !skipBodyScan {
-			doc.Scan = mdscan.Scan(raw, fmDoc.BodyStart, fmDoc.BodyStartLine)
-			var prevDate string
-			for _, h := range doc.Scan.Headings {
-				if h.Level == 2 {
-					heading := strings.TrimSpace(h.Text)
-					if _, ok := ParseDateOnly(heading); !ok {
-						diags = append(diags, Diagnostic{
-							Code:     CodeLogDateHeading,
-							Severity: SeverityError,
-							Path:     relPath,
-							Line:     h.Line,
-							Message:  fmt.Sprintf("log.md date heading %q must use ISO 8601 YYYY-MM-DD form", heading),
-						})
-					} else {
-						if prevDate != "" && heading > prevDate {
-							diags = append(diags, Diagnostic{
-								Code:     CodeLogDateOrder,
-								Severity: SeverityWarning,
-								Path:     relPath,
-								Line:     h.Line,
-								Message:  fmt.Sprintf("log.md should list newest date first (%s follows %s)", heading, prevDate),
-							})
-						}
-						prevDate = heading
-					}
-				}
-			}
+			diags = append(diags, scanDocumentBody(doc)...)
 		}
 		return doc, diags
 	}
@@ -683,7 +784,7 @@ func parseDocumentBytes(relPath string, raw []byte, specVer SpecVersion, asOf ti
 				Line:     1,
 				Message:  "subdirectory index.md must not have frontmatter",
 			})
-			doc.Scan = mdscan.Scan(raw, 0, 1)
+			doc.setScan(mdscan.Scan(raw, 0, 1))
 			return doc, diags
 		}
 		doc.HasFrontmatter = fmDoc.HasFrontmatter
@@ -691,7 +792,7 @@ func parseDocumentBytes(relPath string, raw []byte, specVer SpecVersion, asOf ti
 		doc.BodyStart = fmDoc.BodyStart
 		doc.BodyStartLine = fmDoc.BodyStartLine
 		// Scan index.md even under SkipBodyScan so `list --group-by dir` has section titles cheaply.
-		doc.Scan = mdscan.Scan(raw, fmDoc.BodyStart, fmDoc.BodyStartLine)
+		doc.setScan(mdscan.Scan(raw, fmDoc.BodyStart, fmDoc.BodyStartLine))
 		if fmDoc.HasFrontmatter {
 			msg := "subdirectory index.md must not have frontmatter"
 			if fmDoc.Root != nil && fmDoc.Root.Get("okf_version") != nil {
@@ -716,17 +817,18 @@ func parseDocumentBytes(relPath string, raw []byte, specVer SpecVersion, asOf ti
 	}
 	if fmErr != nil {
 		doc.ParseErr = true
+		doc.scanned = true
 		return doc, []Diagnostic{diagnosticFromParseErr(relPath, fmErr)}
 	}
 	doc.HasFrontmatter = fmDoc.HasFrontmatter
 	doc.Frontmatter = fmDoc.Root
 	doc.BodyStart = fmDoc.BodyStart
 	doc.BodyStartLine = fmDoc.BodyStartLine
-	if !skipBodyScan {
-		doc.Scan = mdscan.Scan(raw, fmDoc.BodyStart, fmDoc.BodyStartLine)
-	}
 
 	if !fmDoc.HasFrontmatter || fmDoc.Root == nil {
+		if !skipBodyScan {
+			scanDocumentBody(doc)
+		}
 		if specVer.RequiresConceptType() {
 			return doc, []Diagnostic{{
 				Code:     CodeMissingType,
@@ -741,6 +843,9 @@ func parseDocumentBytes(relPath string, raw []byte, specVer SpecVersion, asOf ti
 
 	typeEntry, hasTypeKey := fmDoc.Root.Lookup("type")
 	if !hasTypeKey || typeEntry.Value.IsEmpty() {
+		if !skipBodyScan {
+			scanDocumentBody(doc)
+		}
 		if specVer.RequiresConceptType() {
 			return doc, []Diagnostic{{
 				Code:     CodeMissingType,
@@ -757,6 +862,9 @@ func parseDocumentBytes(relPath string, raw []byte, specVer SpecVersion, asOf ti
 	typeVal, isTypeStr := typeEntry.Value.AsString()
 	typeVal = strings.TrimSpace(typeVal)
 	if !isTypeStr {
+		if !skipBodyScan {
+			scanDocumentBody(doc)
+		}
 		return doc, []Diagnostic{{
 			Code:     CodeNonStringField,
 			Severity: SeverityWarning,
@@ -766,6 +874,9 @@ func parseDocumentBytes(relPath string, raw []byte, specVer SpecVersion, asOf ti
 		}}
 	}
 	if typeVal == "" {
+		if !skipBodyScan {
+			scanDocumentBody(doc)
+		}
 		if specVer.RequiresConceptType() {
 			return doc, []Diagnostic{{
 				Code:     CodeMissingType,
@@ -779,24 +890,90 @@ func parseDocumentBytes(relPath string, raw []byte, specVer SpecVersion, asOf ti
 	}
 
 	c := &Concept{
+		Doc:           doc,
 		Path:          relPath,
 		ID:            strings.TrimSuffix(relPath, ".md"),
 		Type:          typeVal,
 		Status:        "stable",
 		StatusKnown:   true,
 		TrustTier:     TrustUnverified,
-		RawBytes:      raw,
-		BodyStart:     fmDoc.BodyStart,
-		BodyStartLine: fmDoc.BodyStartLine,
-		Frontmatter:   fmDoc.Root,
-		Scan:          doc.Scan,
+		RawBytes:      doc.RawBytes,
+		BodyStart:     doc.BodyStart,
+		BodyStartLine: doc.BodyStartLine,
+		Frontmatter:   doc.Frontmatter,
 	}
 	doc.Kind = DocConcept
 	doc.Concept = c
 
+	if !skipBodyScan {
+		scanDocumentBody(doc)
+	}
+
 	var diags []Diagnostic
 	extractConceptFields(c, fmDoc.Root, specVer, asOf, &diags)
 	return doc, diags
+}
+
+// scanDocumentBody runs mdscan.Scan on doc (syncing doc.Concept.Scan when
+// present) and returns any body-scan conformance diagnostics (log.md date
+// heading syntax and ordering).
+func scanDocumentBody(doc *Document) []Diagnostic {
+	if doc == nil || doc.scanned {
+		return nil
+	}
+	switch doc.Kind {
+	case DocOther:
+		if doc.ParseErr {
+			doc.scanned = true
+			return nil
+		}
+		doc.setScan(mdscan.Scan(doc.RawBytes, doc.BodyStart, doc.BodyStartLine))
+		return nil
+	case DocIndex:
+		if doc.ParseErr {
+			doc.setScan(mdscan.Scan(doc.RawBytes, 0, 1))
+			return nil
+		}
+		doc.setScan(mdscan.Scan(doc.RawBytes, doc.BodyStart, doc.BodyStartLine))
+		return nil
+	case DocLog:
+		if doc.ParseErr {
+			doc.setScan(mdscan.Scan(doc.RawBytes, 0, 1))
+			return nil
+		}
+		doc.setScan(mdscan.Scan(doc.RawBytes, doc.BodyStart, doc.BodyStartLine))
+		var diags []Diagnostic
+		var prevDate string
+		for _, h := range doc.Scan.Headings {
+			if h.Level == 2 {
+				heading := strings.TrimSpace(h.Text)
+				if _, ok := ParseDateOnly(heading); !ok {
+					diags = append(diags, Diagnostic{
+						Code:     CodeLogDateHeading,
+						Severity: SeverityError,
+						Path:     doc.Path,
+						Line:     h.Line,
+						Message:  fmt.Sprintf("log.md date heading %q must use ISO 8601 YYYY-MM-DD form", heading),
+					})
+				} else {
+					if prevDate != "" && heading > prevDate {
+						diags = append(diags, Diagnostic{
+							Code:     CodeLogDateOrder,
+							Severity: SeverityWarning,
+							Path:     doc.Path,
+							Line:     h.Line,
+							Message:  fmt.Sprintf("log.md should list newest date first (%s follows %s)", heading, prevDate),
+						})
+					}
+					prevDate = heading
+				}
+			}
+		}
+		return diags
+	default:
+		doc.setScan(mdscan.Scan(doc.RawBytes, doc.BodyStart, doc.BodyStartLine))
+		return nil
+	}
 }
 
 // isValidActor checks OKF §7 actor forms: `<producer>/<version>` or `<scheme>:<id>`.

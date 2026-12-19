@@ -238,158 +238,199 @@ func (b *Bundle) lookupInventory(cleaned string, trailingSlash bool) (targetReso
 	return targetResolution{}, false
 }
 
-// buildGraphAndValidateLinks resolves Markdown links across ALL bundle documents
-// (concepts, index.md, log.md, other), frontmatter path fields on concepts,
-// footnote attributions, superseded_by chains, and Attested Computation contracts.
-func (b *Bundle) buildGraphAndValidateLinks() {
-	type edgeKey struct {
-		from string
-		to   string
-		kind string
-	}
-	seenConceptEdges := make(map[edgeKey]bool)
-	seenDocEdges := make(map[edgeKey]bool)
+type edgeKey struct {
+	from string
+	to   string
+	kind string
+}
 
-	addDocEdge := func(from, to, kind string, line int) {
-		if from == "" || to == "" || from == to {
-			return
-		}
-		if _, ok := b.DocByPath[to]; !ok {
-			return
-		}
-		k := edgeKey{from: from, to: to, kind: kind}
-		if !seenDocEdges[k] {
-			seenDocEdges[k] = true
-			b.DocEdges = append(b.DocEdges, Edge{
-				From: from,
-				To:   to,
-				Kind: kind,
-				Line: line,
-			})
-		}
-		// Concept graph includes only concept-to-concept edges.
-		if _, fromIsConcept := b.ConceptByPath[from]; fromIsConcept {
-			if _, toIsConcept := b.ConceptByPath[to]; toIsConcept {
-				if !seenConceptEdges[k] {
-					seenConceptEdges[k] = true
-					b.Edges = append(b.Edges, Edge{
-						From: from,
-						To:   to,
-						Kind: kind,
-						Line: line,
-					})
-				}
+type edgeGraph struct {
+	seenConceptEdges map[edgeKey]bool
+	seenDocEdges     map[edgeKey]bool
+}
+
+func newEdgeGraph() *edgeGraph {
+	return &edgeGraph{
+		seenConceptEdges: make(map[edgeKey]bool),
+		seenDocEdges:     make(map[edgeKey]bool),
+	}
+}
+
+func (g *edgeGraph) add(b *Bundle, from, to, kind string, line int) {
+	if from == "" || to == "" || from == to {
+		return
+	}
+	if _, ok := b.DocByPath[to]; !ok {
+		return
+	}
+	k := edgeKey{from: from, to: to, kind: kind}
+	if !g.seenDocEdges[k] {
+		g.seenDocEdges[k] = true
+		b.DocEdges = append(b.DocEdges, Edge{
+			From: from,
+			To:   to,
+			Kind: kind,
+			Line: line,
+		})
+	}
+	// Concept graph includes only concept-to-concept edges.
+	if _, fromIsConcept := b.ConceptByPath[from]; fromIsConcept {
+		if _, toIsConcept := b.ConceptByPath[to]; toIsConcept {
+			if !g.seenConceptEdges[k] {
+				g.seenConceptEdges[k] = true
+				b.Edges = append(b.Edges, Edge{
+					From: from,
+					To:   to,
+					Kind: kind,
+					Line: line,
+				})
 			}
 		}
 	}
+}
 
-	// 1. Validate & index links across ALL scanned bundle documents (concepts, index.md, log.md, other).
+func appendUniqueExternalLink(doc *Document, u string) {
+	if u == "" {
+		return
+	}
+	for _, existing := range doc.ExternalLinks {
+		if existing == u {
+			return
+		}
+	}
+	doc.ExternalLinks = append(doc.ExternalLinks, u)
+}
+
+// resolveFrontmatterRefs executes Phase (d): resolving frontmatter path fields
+// (including superseded_by canonicalization, computation paths, and cycle
+// detection) without requiring Markdown body scanning.
+func (b *Bundle) resolveFrontmatterRefs(eg *edgeGraph) {
 	for _, doc := range b.Docs {
-		seenExt := make(map[string]bool)
-		addExt := func(u string) {
-			if u != "" && !seenExt[u] {
-				seenExt[u] = true
-				doc.ExternalLinks = append(doc.ExternalLinks, u)
-			}
+		c := doc.Concept
+		if c == nil {
+			continue
 		}
-
-		// Frontmatter path fields & footnote refs (concepts only).
-		if c := doc.Concept; c != nil {
-			sourceIDTarget := make(map[string]string)
-
-			for _, pr := range c.pathRefs {
-				if pr.scope && isScopeDescriptor(pr.raw) {
-					continue
-				}
-				res := b.resolveTarget(c.Path, pr.raw, true)
-				if res.invalidURI {
-					b.Diagnostics = append(b.Diagnostics, Diagnostic{
-						Code:     CodeInvalidURI,
-						Severity: SeverityWarning,
-						Path:     c.Path,
-						Line:     pr.line,
-						Message:  fmt.Sprintf("invalid URI encoding in %s: %q", pr.kind, pr.raw),
-					})
-					continue
-				}
-				if res.external {
-					if res.escaping {
-						if pr.kind == EdgeSupersededBy {
-							b.Diagnostics = append(b.Diagnostics, Diagnostic{
-								Code:     CodeDanglingSupersededBy,
-								Severity: SeverityWarning,
-								Path:     c.Path,
-								Line:     pr.line,
-								Message:  fmt.Sprintf("superseded_by %q resolves outside the bundle", pr.raw),
-							})
-						} else {
-							b.Diagnostics = append(b.Diagnostics, Diagnostic{
-								Code:     CodeUnresolvedPath,
-								Severity: SeverityWarning,
-								Path:     c.Path,
-								Line:     pr.line,
-								Message:  fmt.Sprintf("%s target %q leaves the bundle", pr.kind, pr.raw),
-							})
-						}
-					} else {
-						addExt(pr.raw)
-						if pr.kind == EdgeSupersededBy {
-							b.Diagnostics = append(b.Diagnostics, Diagnostic{
-								Code:     CodeDanglingSupersededBy,
-								Severity: SeverityWarning,
-								Path:     c.Path,
-								Line:     pr.line,
-								Message:  fmt.Sprintf("superseded_by %q resolves outside the bundle", pr.raw),
-							})
-						}
-					}
-					continue
-				}
-				if !res.exists {
+		for _, pr := range c.pathRefs {
+			if pr.scope && isScopeDescriptor(pr.raw) {
+				continue
+			}
+			res := b.resolveTarget(c.Path, pr.raw, true)
+			if res.invalidURI {
+				b.graphDiags = append(b.graphDiags, Diagnostic{
+					Code:     CodeInvalidURI,
+					Severity: SeverityWarning,
+					Path:     c.Path,
+					Line:     pr.line,
+					Message:  fmt.Sprintf("invalid URI encoding in %s: %q", pr.kind, pr.raw),
+				})
+				continue
+			}
+			if res.external {
+				if res.escaping {
 					if pr.kind == EdgeSupersededBy {
-						b.Diagnostics = append(b.Diagnostics, Diagnostic{
+						b.graphDiags = append(b.graphDiags, Diagnostic{
 							Code:     CodeDanglingSupersededBy,
 							Severity: SeverityWarning,
 							Path:     c.Path,
 							Line:     pr.line,
-							Message:  fmt.Sprintf("superseded_by target %q does not exist in bundle", pr.raw),
+							Message:  fmt.Sprintf("superseded_by %q resolves outside the bundle", pr.raw),
 						})
 					} else {
-						b.Diagnostics = append(b.Diagnostics, Diagnostic{
+						b.graphDiags = append(b.graphDiags, Diagnostic{
 							Code:     CodeUnresolvedPath,
 							Severity: SeverityWarning,
 							Path:     c.Path,
 							Line:     pr.line,
-							Message:  fmt.Sprintf("%s target %q does not exist in bundle", pr.kind, pr.raw),
+							Message:  fmt.Sprintf("%s target %q leaves the bundle", pr.kind, pr.raw),
 						})
 					}
-					continue
-				}
-
-				switch pr.kind {
-				case EdgeSupersededBy:
-					if _, isConcept := b.ConceptByPath[res.resolved]; !isConcept {
-						b.Diagnostics = append(b.Diagnostics, Diagnostic{
+				} else {
+					appendUniqueExternalLink(doc, pr.raw)
+					if pr.kind == EdgeSupersededBy {
+						b.graphDiags = append(b.graphDiags, Diagnostic{
 							Code:     CodeDanglingSupersededBy,
 							Severity: SeverityWarning,
 							Path:     c.Path,
 							Line:     pr.line,
-							Message:  fmt.Sprintf("superseded_by target %q is not a concept", pr.raw),
+							Message:  fmt.Sprintf("superseded_by %q resolves outside the bundle", pr.raw),
 						})
-					} else {
-						c.SupersededBy = res.resolved
-						addDocEdge(c.Path, res.resolved, EdgeSupersededBy, pr.line)
 					}
-				case EdgeComputation:
-					if !res.isDir {
-						c.ComputationPath = res.resolved
-					}
-					addDocEdge(c.Path, res.resolved, EdgeComputation, pr.line)
-				default:
-					addDocEdge(c.Path, res.resolved, pr.kind, pr.line)
 				}
+				continue
+			}
+			if !res.exists {
+				if pr.kind == EdgeSupersededBy {
+					b.graphDiags = append(b.graphDiags, Diagnostic{
+						Code:     CodeDanglingSupersededBy,
+						Severity: SeverityWarning,
+						Path:     c.Path,
+						Line:     pr.line,
+						Message:  fmt.Sprintf("superseded_by target %q does not exist in bundle", pr.raw),
+					})
+				} else {
+					b.graphDiags = append(b.graphDiags, Diagnostic{
+						Code:     CodeUnresolvedPath,
+						Severity: SeverityWarning,
+						Path:     c.Path,
+						Line:     pr.line,
+						Message:  fmt.Sprintf("%s target %q does not exist in bundle", pr.kind, pr.raw),
+					})
+				}
+				continue
 			}
 
+			switch pr.kind {
+			case EdgeSupersededBy:
+				if _, isConcept := b.ConceptByPath[res.resolved]; !isConcept {
+					b.graphDiags = append(b.graphDiags, Diagnostic{
+						Code:     CodeDanglingSupersededBy,
+						Severity: SeverityWarning,
+						Path:     c.Path,
+						Line:     pr.line,
+						Message:  fmt.Sprintf("superseded_by target %q is not a concept", pr.raw),
+					})
+				} else {
+					c.SupersededBy = res.resolved
+					eg.add(b, c.Path, res.resolved, EdgeSupersededBy, pr.line)
+				}
+			case EdgeComputation:
+				if !res.isDir {
+					c.ComputationPath = res.resolved
+				}
+				eg.add(b, c.Path, res.resolved, EdgeComputation, pr.line)
+			default:
+				eg.add(b, c.Path, res.resolved, pr.kind, pr.line)
+			}
+		}
+
+		if c.Type == "Attested Computation" && c.ComputationRaw != "" {
+			c.Attestable = b.evaluateAttestable(c)
+		}
+	}
+
+	// Detect superseded_by cycles across deprecated concepts.
+	for _, c := range b.Concepts {
+		if c.Status == "deprecated" && c.SupersededBy != "" {
+			if _, chain, err := b.FollowSuperseded(c.Path); err == ErrSupersededCycle {
+				b.graphDiags = append(b.graphDiags, Diagnostic{
+					Code:     CodeSupersededCycle,
+					Severity: SeverityWarning,
+					Path:     c.Path,
+					Line:     c.SupersededByLine,
+					Message:  fmt.Sprintf("superseded_by cycle detected: %s", strings.Join(chain, " -> ")),
+				})
+			}
+		}
+	}
+}
+
+// validateBodyLinks executes the link-graph portion of Phase (e): validating
+// Markdown body links, #fragments, footnote attributions, and inline Attested
+// Computation code blocks across all scanned bundle documents.
+func (b *Bundle) validateBodyLinks(eg *edgeGraph) {
+	for _, doc := range b.Docs {
+		if c := doc.Concept; c != nil {
+			sourceIDTarget := make(map[string]string)
 			for _, src := range c.Sources {
 				if src.ID == "" || src.Resource == "" || isScopeDescriptor(src.Resource) {
 					continue
@@ -402,9 +443,9 @@ func (b *Bundle) buildGraphAndValidateLinks() {
 				}
 			}
 
-			for _, fn := range c.Scan.FootnoteRefs {
+			for _, fn := range doc.Scan.FootnoteRefs {
 				if targetPath, ok := sourceIDTarget[fn.Label]; ok {
-					addDocEdge(c.Path, targetPath, EdgeFootnoteRef, fn.Line)
+					eg.add(b, c.Path, targetPath, EdgeFootnoteRef, fn.Line)
 				}
 			}
 		}
@@ -413,7 +454,7 @@ func (b *Bundle) buildGraphAndValidateLinks() {
 		for _, lnk := range doc.Scan.Links {
 			res := b.resolveTarget(doc.Path, lnk.Target, false)
 			if res.invalidURI {
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
+				b.graphDiags = append(b.graphDiags, Diagnostic{
 					Code:     CodeInvalidURI,
 					Severity: SeverityWarning,
 					Path:     doc.Path,
@@ -424,7 +465,7 @@ func (b *Bundle) buildGraphAndValidateLinks() {
 			}
 			if res.external {
 				if res.escaping {
-					b.Diagnostics = append(b.Diagnostics, Diagnostic{
+					b.graphDiags = append(b.graphDiags, Diagnostic{
 						Code:     CodeUnresolvedLink,
 						Severity: SeverityWarning,
 						Path:     doc.Path,
@@ -432,12 +473,12 @@ func (b *Bundle) buildGraphAndValidateLinks() {
 						Message:  fmt.Sprintf("link %q leaves the bundle", lnk.Target),
 					})
 				} else if !lnk.IsImage {
-					addExt(lnk.Target)
+					appendUniqueExternalLink(doc, lnk.Target)
 				}
 				continue
 			}
 			if !res.exists {
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
+				b.graphDiags = append(b.graphDiags, Diagnostic{
 					Code:     CodeUnresolvedLink,
 					Severity: SeverityWarning,
 					Path:     doc.Path,
@@ -452,7 +493,7 @@ func (b *Bundle) buildGraphAndValidateLinks() {
 				if targetDoc, ok := b.DocByPath[res.resolved]; ok {
 					decodedFrag := unescapeFragment(res.fragment)
 					if !targetDoc.Scan.HasFragment(decodedFrag) {
-						b.Diagnostics = append(b.Diagnostics, Diagnostic{
+						b.graphDiags = append(b.graphDiags, Diagnostic{
 							Code:     CodeUnresolvedFragment,
 							Severity: SeverityWarning,
 							Path:     doc.Path,
@@ -464,7 +505,7 @@ func (b *Bundle) buildGraphAndValidateLinks() {
 			}
 
 			if !lnk.IsImage && !res.isSelfOnly {
-				addDocEdge(doc.Path, res.resolved, EdgeMarkdownLink, lnk.Line)
+				eg.add(b, doc.Path, res.resolved, EdgeMarkdownLink, lnk.Line)
 			}
 		}
 
@@ -472,22 +513,9 @@ func (b *Bundle) buildGraphAndValidateLinks() {
 			c.Attestable = b.evaluateAttestable(c)
 		}
 	}
+}
 
-	// 2. Detect superseded_by cycles across deprecated concepts.
-	for _, c := range b.Concepts {
-		if c.Status == "deprecated" && c.SupersededBy != "" {
-			if _, chain, err := b.FollowSuperseded(c.Path); err == ErrSupersededCycle {
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
-					Code:     CodeSupersededCycle,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     c.SupersededByLine,
-					Message:  fmt.Sprintf("superseded_by cycle detected: %s", strings.Join(chain, " -> ")),
-				})
-			}
-		}
-	}
-
+func (b *Bundle) finalizeEdges() {
 	sortEdges(b.Edges)
 	sortEdges(b.DocEdges)
 
@@ -568,9 +596,13 @@ func (b *Bundle) evaluateAttestable(c *Concept) bool {
 	if c.ComputationRaw != "" {
 		return c.ComputationPath != ""
 	}
-	for _, h := range c.Scan.Headings {
+	scan := c.Scan
+	if c.Doc != nil {
+		scan = c.Doc.Scan
+	}
+	for _, h := range scan.Headings {
 		if h.Text == "Computation" {
-			for _, cb := range c.Scan.CodeBlocks {
+			for _, cb := range scan.CodeBlocks {
 				if cb.StartByte >= h.StartByte && cb.StartByte < h.EndByte {
 					return true
 				}
@@ -705,7 +737,9 @@ func (b *Bundle) ResolveRef(rawRef string, opts ResolveOptions) (*Document, erro
 			for _, c := range b.Concepts {
 				cStem := strings.TrimSuffix(path.Base(c.Path), ".md")
 				if cStem == stem {
-					if d, ok := b.DocByPath[c.Path]; ok {
+					if c.Doc != nil {
+						matches = append(matches, c.Doc)
+					} else if d, ok := b.DocByPath[c.Path]; ok {
 						matches = append(matches, d)
 					}
 				}
