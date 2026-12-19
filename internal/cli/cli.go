@@ -462,6 +462,7 @@ Flags:
   --check-orphans             Warn on concepts with zero inbound bundle links
   --check-index-coverage      Warn when a directory index.md omits a concept in that directory
   --warn-non-concepts         Warn on non-reserved .md files without frontmatter or type
+  --rule CODE=LEVEL           Override a rule level: off, warning, or error (repeatable)
   --check-links-from FILE     Validate relative links and anchors in external Markdown FILE (repeatable)
   --json                      Emit JSON output to stdout
 `, prog)

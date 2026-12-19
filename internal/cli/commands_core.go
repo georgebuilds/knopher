@@ -693,7 +693,7 @@ func runValidate(cfg globalConfig, args []string, env Env) int {
 	asJSON := false
 
 	var pol okf.Policy
-	var reqRootFields, reqFields, forbidFields, reqHeadings, checkLinksFrom stringListFlag
+	var reqRootFields, reqFields, forbidFields, reqHeadings, checkLinksFrom, ruleOverrides stringListFlag
 
 	fs.BoolVar(&strict, "strict", false, "Treat warnings as failures")
 	fs.BoolVar(&noPolicy, "no-policy", false, "Ignore x-knopher policy in bundle-root index.md")
@@ -708,6 +708,7 @@ func runValidate(cfg globalConfig, args []string, env Env) int {
 	fs.BoolVar(&pol.CheckOrphans, "check-orphans", false, "Warn on concepts with zero inbound bundle links")
 	fs.BoolVar(&pol.CheckIndexCoverage, "check-index-coverage", false, "Warn when directory index.md omits a concept")
 	fs.BoolVar(&pol.WarnNonConcepts, "warn-non-concepts", false, "Warn on non-reserved .md files without frontmatter or type")
+	fs.Var(&ruleOverrides, "rule", "Override a rule's level: CODE=off|warning|error (repeatable)")
 	fs.Var(&checkLinksFrom, "check-links-from", "Validate relative links and anchors in external Markdown file (repeatable)")
 	fs.BoolVar(&asJSON, "json", false, "Emit JSON output")
 
@@ -730,6 +731,24 @@ func runValidate(cfg globalConfig, args []string, env Env) int {
 	pol.RequireFields = reqFields
 	pol.ForbidFields = forbidFields
 	pol.RequireHeadings = reqHeadings
+	for _, spec := range ruleOverrides {
+		code, rawLvl, hasEq := strings.Cut(spec, "=")
+		code = strings.TrimSpace(code)
+		if !hasEq || code == "" {
+			fmt.Fprintf(env.Err, "%s validate: invalid --rule %q (expected CODE=off|warning|error)\n", cfg.prog, spec)
+			return ExitUsage
+		}
+		if !okf.IsKnownRuleCode(code) {
+			fmt.Fprintf(env.Err, "%s validate: unknown rule code %q in --rule %q\n", cfg.prog, code, spec)
+			return ExitUsage
+		}
+		lvl, ok := okf.ParseRuleLevel(rawLvl)
+		if !ok {
+			fmt.Fprintf(env.Err, "%s validate: invalid level %q in --rule %q (expected off, warning, or error)\n", cfg.prog, rawLvl, spec)
+			return ExitUsage
+		}
+		pol.SetRule(code, lvl)
+	}
 	var externalFiles []string
 	for _, f := range checkLinksFrom {
 		if !filepath.IsAbs(f) && cfg.wd != "" {
@@ -752,6 +771,7 @@ func runValidate(cfg globalConfig, args []string, env Env) int {
 			fmt.Fprintf(env.Err, "%s: %v\n", cfg.prog, err)
 			return ExitUsage
 		}
+		extDiags = b.EffectivePolicy.ApplyRuleOverrides(extDiags)
 		if len(extDiags) > 0 {
 			b.Diagnostics = append(b.Diagnostics, extDiags...)
 			okf.SortDiagnostics(b.Diagnostics)
