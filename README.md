@@ -89,8 +89,8 @@ knopher graph [--format mermaid|dot|json] [--prefix DIR/] [--current] [--edge-ki
 # Bundle summary (counts, edges, words, status/trust, stale, orphans, hubs) or facet frequencies
 knopher stats [--facet tags|types|status|trust] [--json]
 
-# Validate OKF v0.3 conformance plus optional editorial policies
-knopher validate [--strict] [--no-policy] [--check-stale] [--fail-on-unresolved] [POLICY FLAGS] [--json]
+# Validate OKF v0.3 conformance plus optional editorial policies and per-rule overrides
+knopher validate [--strict] [--no-policy] [--check-stale] [--fail-on-unresolved] [--rule CODE=off|warning|error] [POLICY FLAGS] [--json]
 ```
 
 ### Forgiving references (`REF`)
@@ -116,8 +116,13 @@ x-knopher:
   check_orphans: true
   check_index_coverage: true
   fail_on_unresolved: true
+  rules:
+    policy/orphan: error
+    okf/unresolved-fragment: warning
 ---
 ```
+
+Misspelled keys, wrong-typed values, or forbidden host-only keys (`check_links_from`) inside `x-knopher:` emit `okf/unknown-policy-key` or `okf/invalid-policy` warnings so `validate --strict` catches policy configuration mistakes loudly. Use repeatable `--rule CODE=off|warning|error` flags (or `Policy.Rules` in Go) to disable, downgrade, or escalate individual rules without `--no-policy` clearing the rest of the bundle policy.
 
 Checking links in Markdown files outside the bundle (such as a repository's `AGENTS.md`) is strictly host/CLI-only via `--check-links-from FILE` so untrusted bundles can never read files outside `--root`.
 

@@ -202,7 +202,7 @@ func (b *Bundle) resolveTarget(fromPath, raw string, isPathField bool) targetRes
 
 	// OKF §6.2 & §12.1 fallback: in 0.2/earlier or unversioned bundles,
 	// a bare frontmatter path field without leading '/' may resolve from the bundle root.
-	if isPathField && !hasLeadingSlash && b.VersionMode != Version03 {
+	if isPathField && !hasLeadingSlash && b.SpecVersion.AllowsBareRootPathFallback() {
 		rootCleaned, rootEscaped := resolveLexical("", decoded, true)
 		if !rootEscaped {
 			if res, ok := b.lookupInventory(rootCleaned, hasTrailingSlash); ok {

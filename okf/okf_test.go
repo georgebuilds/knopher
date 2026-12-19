@@ -480,7 +480,10 @@ generated: { by: "bad actor", at: "2026-06-01" }
 	if !hasDiag(b.Diagnostics, CodeLogDateOrder, SeverityWarning, "log.md") {
 		t.Errorf("expected okf/log-date-order on log.md")
 	}
-	// Security boundary: check_links_from in x-knopher must NOT have run!
+	// Security boundary: check_links_from in x-knopher must be rejected with okf/invalid-policy and MUST NOT run!
+	if !hasDiag(b.Diagnostics, CodeInvalidPolicy, SeverityWarning, "index.md") {
+		t.Errorf("expected okf/invalid-policy for forbidden x-knopher.check_links_from; got %#v", b.Diagnostics)
+	}
 	if hasDiag(b.Diagnostics, CodePolicyExternalBrokenLink, SeverityError, "../AGENTS.md") {
 		t.Errorf("x-knopher check_links_from must be ignored for security")
 	}

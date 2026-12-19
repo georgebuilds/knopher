@@ -61,3 +61,22 @@ func ExampleParseDocumentBytes() {
 	// Output:
 	// kind=concept title=Daily Active Users diagnostics=0
 }
+
+func ExampleParseSpecVersion() {
+	v03 := okf.ParseSpecVersion("0.3")
+	v04 := okf.ParseSpecVersion("0.4")
+	fmt.Printf("0.3 supported=%v requiresType=%v\n", v03.Supported, v03.RequiresConceptType())
+	fmt.Printf("0.4 supported=%v parsed=%v major=%d minor=%d\n", v04.Supported, v04.Parsed, v04.Major, v04.Minor)
+	// Output:
+	// 0.3 supported=true requiresType=false
+	// 0.4 supported=false parsed=true major=0 minor=4
+}
+
+func ExampleParsePolicy() {
+	raw := []byte("---\nokf_version: \"0.3\"\nx-knopher:\n  check_orphans: true\n  rules:\n    policy/orphan: error\n---\n")
+	doc, _ := okf.ParseDocumentBytes("index.md", raw, okf.ParseOptions{})
+	pol, diags := okf.ParsePolicy(doc)
+	fmt.Printf("orphan=%s diagnostics=%d\n", pol.RuleLevel(okf.CodePolicyOrphan), len(diags))
+	// Output:
+	// orphan=error diagnostics=0
+}

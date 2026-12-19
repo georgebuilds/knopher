@@ -1714,3 +1714,150 @@ Neighbor body text.
 		t.Fatalf("unexpected JSON concepts: %+v", env.Concepts)
 	}
 }
+
+func TestCLIValidateDebt2DiagnosticsAndRuleOverrides(t *testing.T) {
+	// 1. Unknown okf_version emits okf/unsupported-version and fails validate --strict,
+	// while preserving the existing validateJSONEnvelope schema.
+	futureDir := t.TempDir()
+	writeFixture(t, futureDir, "index.md", "---\nokf_version: \"0.4\"\ntitle: Future\n---\n")
+	writeFixture(t, futureDir, "a.md", "---\ntype: Note\ntitle: A\n---\n# A\n")
+
+	code, out, errOut := runCLI([]string{"knp", "--root", futureDir, "validate", "--json"}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("validate non-strict on 0.4 expected exit 0, got code=%d err=%q out=%s", code, errOut, out)
+	}
+	var env validateJSONEnvelope
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, out)
+	}
+	if !env.OK || env.OKFVersion != "0.4" || env.Errors != 0 || env.Warnings != 1 ||
+		len(env.Diagnostics) != 1 || env.Diagnostics[0].Code != "okf/unsupported-version" {
+		t.Fatalf("unexpected 0.4 validate JSON: %+v", env)
+	}
+
+	code, out, _ = runCLI([]string{"knp", "--root", futureDir, "validate", "--strict", "--json"}, nil)
+	if code != ExitFail {
+		t.Fatalf("validate --strict on 0.4 expected exit 1, got %d\n%s", code, out)
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil || env.OK {
+		t.Fatalf("expected ok=false in --strict JSON: %s", out)
+	}
+
+	// 2. Misconfigured x-knopher fails validate --strict loudly; --no-policy bypasses it.
+	badPolDir := t.TempDir()
+	writeFixture(t, badPolDir, "index.md", `---
+okf_version: "0.3"
+title: Bad Policy
+x-knopher:
+  check_orphan: true
+  check_orphans: "true"
+  check_links_from: ["../AGENTS.md"]
+---
+`)
+	writeFixture(t, badPolDir, "a.md", "---\ntype: Note\ntitle: A\n---\n# A\n")
+
+	code, out, _ = runCLI([]string{"knp", "--root", badPolDir, "validate", "--strict", "--json"}, nil)
+	if code != ExitFail {
+		t.Fatalf("validate --strict on misconfigured x-knopher expected exit 1, got %d\n%s", code, out)
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	hasUnknownKey := false
+	hasInvalidPol := false
+	for _, d := range env.Diagnostics {
+		if d.Code == "okf/unknown-policy-key" {
+			hasUnknownKey = true
+		}
+		if d.Code == "okf/invalid-policy" {
+			hasInvalidPol = true
+		}
+	}
+	if !hasUnknownKey || !hasInvalidPol {
+		t.Fatalf("expected both okf/unknown-policy-key and okf/invalid-policy, got %+v", env.Diagnostics)
+	}
+
+	code, _, _ = runCLI([]string{"knp", "--root", badPolDir, "validate", "--no-policy", "--strict"}, nil)
+	if code != ExitOK {
+		t.Fatalf("validate --no-policy --strict expected exit 0, got %d", code)
+	}
+
+	// 3. Tri-state --rule overrides selectively disable, downgrade, or escalate without --no-policy.
+	parent := t.TempDir()
+	triDir := filepath.Join(parent, "wiki")
+	writeFixture(t, triDir, "index.md", `---
+okf_version: "0.3"
+title: Tri-State CLI
+x-knopher:
+  check_orphans: true
+  forbid_fields: [timestamp]
+  fail_on_unresolved: true
+---
+# Index
+* [Main](main.md)
+`)
+	writeFixture(t, triDir, "main.md", `---
+type: Note
+title: Main
+timestamp: "2026-01-01"
+---
+# Main
+
+See [missing](missing.md).
+`)
+	writeFixture(t, triDir, "orphan.md", "---\ntype: Note\ntitle: Orphan\n---\n# Orphan\n")
+	extFile := filepath.Join(parent, "EXT.md")
+	writeFixture(t, parent, "EXT.md", "See [broken](wiki/nope.md).\n")
+
+	// Downgrade forbidden-field and unresolved-link to warning, turn off orphan -> exit 0 non-strict, exit 1 strict.
+	code, out, errOut = runCLI([]string{
+		"knp", "--root", triDir, "validate", "--json",
+		"--rule", "policy/orphan=off",
+		"--rule", "policy/forbidden-field=warning",
+		"--rule", "okf/unresolved-link=warning",
+	}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("validate with downgraded rules expected exit 0, got code=%d err=%q out=%s", code, errOut, out)
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if env.Errors != 0 || env.Warnings != 2 {
+		t.Fatalf("expected 0 errors and 2 warnings (forbidden-field + unresolved-link, orphan off), got %+v", env)
+	}
+
+	// Escalate policy/orphan to error -> exit 1 even without --strict.
+	code, out, _ = runCLI([]string{
+		"knp", "--root", triDir, "validate", "--json",
+		"--rule", "policy/orphan=error",
+		"--rule", "policy/forbidden-field=off",
+		"--rule", "okf/unresolved-link=off",
+	}, nil)
+	if code != ExitFail {
+		t.Fatalf("validate with escalated policy/orphan=error expected exit 1, got %d\n%s", code, out)
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil || env.Errors != 1 || env.Warnings != 0 {
+		t.Fatalf("expected 1 error and 0 warnings, got %+v", env)
+	}
+
+	// External link rule override via --check-links-from + --rule policy/external-broken-link=warning.
+	code, out, _ = runCLI([]string{
+		"knp", "--root", triDir, "validate", "--no-policy", "--json",
+		"--check-links-from", extFile,
+		"--rule", "okf/unresolved-link=off",
+		"--rule", "policy/external-broken-link=warning",
+	}, nil)
+	if code != ExitOK {
+		t.Fatalf("expected downgraded external broken link to exit 0 without --strict, got %d\n%s", code, out)
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil || env.Errors != 0 || env.Warnings != 1 {
+		t.Fatalf("expected 0 errors and 1 warning on downgraded external link, got %+v", env)
+	}
+
+	// Invalid --rule flag inputs return ExitUsage (2).
+	for _, badRule := range []string{"missing-equals", "=error", "no/such-rule=off", "policy/orphan=fatal"} {
+		if c, _, _ := runCLI([]string{"knp", "--root", triDir, "validate", "--rule", badRule}, nil); c != ExitUsage {
+			t.Fatalf("--rule %q expected exit 2, got %d", badRule, c)
+		}
+	}
+}
