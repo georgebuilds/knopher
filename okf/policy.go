@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,78 +15,560 @@ import (
 	"github.com/georgebuilds/knopher/mdscan"
 )
 
-// Policy defines opt-in, repo-agnostic editorial validation rules.
-// Rules may come from `x-knopher:` in bundle-root index.md (unless NoPolicy is set)
-// and/or explicit caller options. External Markdown link checks stay strictly
-// outside Policy via CheckExternalLinks so untrusted bundles can never trigger
-// reads outside the bundle root.
+// RuleLevel configures whether a validation rule is inherited, disabled, or
+// emitted at an explicit severity.
+type RuleLevel string
+
+const (
+	// RuleUnset leaves a rule unconfigured so it inherits its base or default behavior.
+	RuleUnset RuleLevel = ""
+	// RuleOff disables an opt-in rule or suppresses diagnostics with its code.
+	RuleOff RuleLevel = "off"
+	// RuleWarning enables an opt-in rule at warning severity or downgrades an error diagnostic to warning.
+	RuleWarning RuleLevel = "warning"
+	// RuleError enables an opt-in rule at error severity or escalates a warning diagnostic to error.
+	RuleError RuleLevel = "error"
+)
+
+// IsSet reports whether r explicitly configures a rule level.
+func (r RuleLevel) IsSet() bool {
+	return r != RuleUnset
+}
+
+// Enabled reports whether r enables a rule (warning or error).
+func (r RuleLevel) Enabled() bool {
+	return r == RuleWarning || r == RuleError
+}
+
+// Severity returns the diagnostic Severity selected by r, falling back to
+// defaultSev when r is unset or off.
+func (r RuleLevel) Severity(defaultSev Severity) Severity {
+	switch r {
+	case RuleError:
+		return SeverityError
+	case RuleWarning:
+		return SeverityWarning
+	default:
+		return defaultSev
+	}
+}
+
+// ParseRuleLevel parses a case-insensitive rule level string ("off", "warning",
+// or "error").
+func ParseRuleLevel(raw string) (RuleLevel, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(RuleOff):
+		return RuleOff, true
+	case string(RuleWarning):
+		return RuleWarning, true
+	case string(RuleError):
+		return RuleError, true
+	default:
+		return RuleUnset, false
+	}
+}
+
+// Policy defines opt-in, repo-agnostic editorial validation rules and per-rule
+// tri-state severity overrides.
+//
+// Rules may come from `x-knopher:` in bundle-root index.md (unless NoPolicy is
+// set) and/or explicit caller options. External Markdown link checks stay
+// strictly outside Policy via CheckExternalLinks so untrusted bundles can never
+// trigger reads outside the bundle root.
 type Policy struct {
-	RequireVersion         string
-	RequireRootFields      []string
-	RequireFields          []string
-	ForbidFields           []string
-	RequireHeadings        []string
+	RequireVersion    string
+	RequireRootFields []string
+	RequireFields     []string
+	ForbidFields      []string
+	RequireHeadings   []string
+
+	// Legacy boolean toggles (preserved for v0.3.x compatibility).
+	// Setting a boolean field to true enables the corresponding check at its
+	// default severity unless overridden in Rules.
 	RequireExtensionPrefix bool
 	CheckOrphans           bool
 	CheckIndexCoverage     bool
 	WarnNonConcepts        bool
 	FailOnUnresolved       bool
 	CheckStale             bool
+
+	// Rules maps diagnostic rule codes (such as CodePolicyOrphan,
+	// CodeUnresolvedLink, or CodeStaleConcept) to explicit tri-state overrides
+	// (RuleOff, RuleWarning, RuleError). Entries in Rules take precedence over
+	// legacy boolean fields during MergePolicy and evaluation.
+	Rules map[string]RuleLevel
 }
 
-var (
-	knownConceptKeys = map[string]bool{
-		"type": true, "title": true, "description": true, "resource": true, "tags": true,
-		"sources": true, "usage_window": true, "generated": true, "verified": true,
-		"status": true, "superseded_by": true, "stale_after": true,
-		"runtime": true, "parameters": true, "computation": true, "executor": true, "attester": true,
+// SetRule sets or clears an explicit tri-state RuleLevel override for code on p.
+func (p *Policy) SetRule(code string, level RuleLevel) {
+	if p == nil || code == "" {
+		return
 	}
-	knownRootIndexKeys = map[string]bool{
-		"okf_version": true, "title": true, "description": true, "license": true,
+	if !level.IsSet() {
+		delete(p.Rules, code)
+		return
 	}
+	if p.Rules == nil {
+		p.Rules = make(map[string]RuleLevel)
+	}
+	p.Rules[code] = level
+}
+
+// RuleLevel returns the effective RuleLevel configured on p for code,
+// accounting for both legacy boolean toggles and explicit Rules overrides.
+func (p Policy) RuleLevel(code string) RuleLevel {
+	rules := p.normalizedRules()
+	return rules[code]
+}
+
+// ApplyRuleOverrides returns a new diagnostic slice with p's configured rule
+// overrides applied (suppressing RuleOff codes and overriding severities for
+// RuleWarning / RuleError).
+func (p Policy) ApplyRuleOverrides(diags []Diagnostic) []Diagnostic {
+	return applyRuleOverrides(diags, p.normalizedRules())
+}
+
+// unresolvedRuleCodes lists the diagnostic codes escalated by FailOnUnresolved.
+var unresolvedRuleCodes = []string{
+	CodeUnresolvedLink,
+	CodeUnresolvedFragment,
+	CodeUnresolvedPath,
+	CodeDanglingSupersededBy,
+}
+
+type boolRuleBinding struct {
+	key        string
+	code       string
+	defaultSev Severity
+	get        func(Policy) bool
+	set        func(*Policy, bool)
+}
+
+var optInBoolBindings = []boolRuleBinding{
+	{
+		key:        "require_extension_prefix",
+		code:       CodePolicyUnprefixedExtensionKey,
+		defaultSev: SeverityWarning,
+		get:        func(p Policy) bool { return p.RequireExtensionPrefix },
+		set:        func(p *Policy, v bool) { p.RequireExtensionPrefix = v },
+	},
+	{
+		key:        "check_orphans",
+		code:       CodePolicyOrphan,
+		defaultSev: SeverityWarning,
+		get:        func(p Policy) bool { return p.CheckOrphans },
+		set:        func(p *Policy, v bool) { p.CheckOrphans = v },
+	},
+	{
+		key:        "check_index_coverage",
+		code:       CodePolicyUnindexedConcept,
+		defaultSev: SeverityWarning,
+		get:        func(p Policy) bool { return p.CheckIndexCoverage },
+		set:        func(p *Policy, v bool) { p.CheckIndexCoverage = v },
+	},
+	{
+		key:        "warn_non_concepts",
+		code:       CodePolicyNonConcept,
+		defaultSev: SeverityWarning,
+		get:        func(p Policy) bool { return p.WarnNonConcepts },
+		set:        func(p *Policy, v bool) { p.WarnNonConcepts = v },
+	},
+	{
+		key:        "check_stale",
+		code:       CodeStaleConcept,
+		defaultSev: SeverityWarning,
+		get:        func(p Policy) bool { return p.CheckStale },
+		set:        func(p *Policy, v bool) { p.CheckStale = v },
+	},
+}
+
+var allRuleCodes = []string{
+	frontmatter.CodeUnterminated,
+	frontmatter.CodeDuplicateKey,
+	frontmatter.CodeUnsupportedYAML,
+	frontmatter.CodeNotMapping,
+	frontmatter.CodeSyntaxError,
+
+	CodeLogFrontmatter,
+	CodeLogDateHeading,
+	CodeLogDateOrder,
+	CodeSubdirIndexFrontmatter,
+	CodeMissingType,
+	CodeMissingRequiredField,
+	CodeMissingRuntime,
+	CodeNonStringField,
+	CodeScalarTags,
+	CodeInvalidActor,
+	CodeInvalidTimestamp,
+	CodeGeneratedDateOnly,
+	CodeUnknownStatus,
+	CodeStaleConcept,
+	CodeSupersededNotDeprecated,
+	CodeDanglingSupersededBy,
+	CodeSupersededCycle,
+	CodeUnresolvedLink,
+	CodeUnresolvedFragment,
+	CodeUnresolvedPath,
+	CodeInvalidURI,
+	CodeSymlinkDirSkipped,
+	CodeSymlinkEscaping,
+	CodeSymlinkBroken,
+	CodeCaseCollision,
+	CodeAttestationIncomplete,
+	CodeFileTooLarge,
+	CodeUnsupportedVersion,
+	CodeInvalidPolicy,
+	CodeUnknownPolicyKey,
+	CodeIOError,
+
+	CodePolicyVersionMismatch,
+	CodePolicyMissingRootField,
+	CodePolicyMissingField,
+	CodePolicyForbiddenField,
+	CodePolicyMissingHeading,
+	CodePolicyUnprefixedExtensionKey,
+	CodePolicyOrphan,
+	CodePolicyUnindexedConcept,
+	CodePolicyNonConcept,
+	CodePolicyExternalBrokenLink,
+	CodePolicyExternalBrokenFragment,
+}
+
+var knownRuleCodeSet = buildKnownRuleCodeSet()
+
+func buildKnownRuleCodeSet() map[string]bool {
+	m := make(map[string]bool, len(allRuleCodes))
+	for _, c := range allRuleCodes {
+		m[c] = true
+	}
+	return m
+}
+
+// IsKnownRuleCode reports whether code is a recognized okf/* or policy/* rule code.
+func IsKnownRuleCode(code string) bool {
+	return knownRuleCodeSet[code]
+}
+
+// KnownRuleCodes returns a sorted list of all recognized diagnostic rule codes.
+func KnownRuleCodes() []string {
+	out := make([]string, len(allRuleCodes))
+	copy(out, allRuleCodes)
+	sort.Strings(out)
+	return out
+}
+
+type policyKeyKind int
+
+const (
+	policyKeyString policyKeyKind = iota
+	policyKeyStringList
+	policyKeyBool
+	policyKeyRulesMap
 )
 
-// ParsePolicyFromRootIndex reads optional `x-knopher:` policy metadata from bundle-root index.md.
+type policyKeySpec struct {
+	name string
+	kind policyKeyKind
+}
+
+var policySchema = []policyKeySpec{
+	{name: "require_version", kind: policyKeyString},
+	{name: "require_root_fields", kind: policyKeyStringList},
+	{name: "require_fields", kind: policyKeyStringList},
+	{name: "forbid_fields", kind: policyKeyStringList},
+	{name: "require_headings", kind: policyKeyStringList},
+	{name: "require_extension_prefix", kind: policyKeyBool},
+	{name: "check_orphans", kind: policyKeyBool},
+	{name: "check_index_coverage", kind: policyKeyBool},
+	{name: "warn_non_concepts", kind: policyKeyBool},
+	{name: "fail_on_unresolved", kind: policyKeyBool},
+	{name: "check_stale", kind: policyKeyBool},
+	{name: "rules", kind: policyKeyRulesMap},
+}
+
+var knownPolicyKeys = buildKnownPolicyKeys()
+
+func buildKnownPolicyKeys() map[string]policyKeyKind {
+	m := make(map[string]policyKeyKind, len(policySchema))
+	for _, spec := range policySchema {
+		m[spec.name] = spec.kind
+	}
+	return m
+}
+
+// forbiddenPolicyKeys names host-only CLI/library options that must never be
+// honored when declared inside bundle-controlled x-knopher frontmatter.
+var forbiddenPolicyKeys = map[string]string{
+	"check_links_from": "x-knopher.check_links_from is forbidden in bundle policy (external link checks are host-only via CheckExternalLinks / --check-links-from)",
+}
+
+// ParsePolicy reads and validates optional `x-knopher:` policy metadata from
+// doc (typically bundle-root index.md), returning the parsed Policy and any
+// policy diagnostics (such as okf/unknown-policy-key or okf/invalid-policy).
+func ParsePolicy(doc *Document) (Policy, []Diagnostic) {
+	if doc == nil || doc.Frontmatter == nil {
+		return Policy{}, nil
+	}
+	docPath := doc.Path
+	if docPath == "" {
+		docPath = "index.md"
+	}
+	return parsePolicyFromNode(docPath, doc.Frontmatter)
+}
+
+// ParsePolicyFromRootIndex reads optional `x-knopher:` policy metadata from
+// bundle-root index.md frontmatter without returning diagnostics. New callers
+// should prefer ParsePolicy to surface misconfigured x-knopher keys and types.
 func ParsePolicyFromRootIndex(root *frontmatter.Node) Policy {
-	var p Policy
-	if root == nil || root.Kind != frontmatter.KindMapping {
-		return p
-	}
-	xk := root.Get("x-knopher")
-	if xk == nil || xk.Kind != frontmatter.KindMapping {
-		return p
-	}
-	if v, ok := xk.Get("require_version").AsString(); ok {
-		p.RequireVersion = strings.TrimSpace(v)
-	}
-	p.RequireRootFields = readStringList(xk.Get("require_root_fields"))
-	p.RequireFields = readStringList(xk.Get("require_fields"))
-	p.ForbidFields = readStringList(xk.Get("forbid_fields"))
-	p.RequireHeadings = readStringList(xk.Get("require_headings"))
-	if n := xk.Get("require_extension_prefix"); n != nil && n.ScalarKind == frontmatter.ScalarBool {
-		p.RequireExtensionPrefix = n.BoolVal
-	}
-	if n := xk.Get("check_orphans"); n != nil && n.ScalarKind == frontmatter.ScalarBool {
-		p.CheckOrphans = n.BoolVal
-	}
-	if n := xk.Get("check_index_coverage"); n != nil && n.ScalarKind == frontmatter.ScalarBool {
-		p.CheckIndexCoverage = n.BoolVal
-	}
-	if n := xk.Get("warn_non_concepts"); n != nil && n.ScalarKind == frontmatter.ScalarBool {
-		p.WarnNonConcepts = n.BoolVal
-	}
-	if n := xk.Get("fail_on_unresolved"); n != nil && n.ScalarKind == frontmatter.ScalarBool {
-		p.FailOnUnresolved = n.BoolVal
-	}
-	if n := xk.Get("check_stale"); n != nil && n.ScalarKind == frontmatter.ScalarBool {
-		p.CheckStale = n.BoolVal
-	}
+	p, _ := parsePolicyFromNode("index.md", root)
 	return p
 }
 
-// MergePolicy overlays explicit CLI flags onto a base (bundle-declared) policy.
+func isNullNode(n *frontmatter.Node) bool {
+	return n == nil || n.Kind == frontmatter.KindNull || (n.Kind == frontmatter.KindScalar && n.ScalarKind == frontmatter.ScalarNull)
+}
+
+func parsePolicyFromNode(docPath string, root *frontmatter.Node) (Policy, []Diagnostic) {
+	var p Policy
+	if root == nil || root.Kind != frontmatter.KindMapping {
+		return p, nil
+	}
+	xkEntry, hasXK := root.Lookup("x-knopher")
+	if !hasXK || isNullNode(xkEntry.Value) {
+		return p, nil
+	}
+	xk := xkEntry.Value
+	if xk.Kind != frontmatter.KindMapping {
+		return p, []Diagnostic{{
+			Code:     CodeInvalidPolicy,
+			Severity: SeverityWarning,
+			Path:     docPath,
+			Line:     xkEntry.KeyLine,
+			Message:  fmt.Sprintf("x-knopher must be a YAML mapping, found %s", xk.TypeName()),
+		}}
+	}
+
+	var diags []Diagnostic
+	addDiag := func(code string, line int, msg string) {
+		diags = append(diags, Diagnostic{
+			Code:     code,
+			Severity: SeverityWarning,
+			Path:     docPath,
+			Line:     line,
+			Message:  msg,
+		})
+	}
+
+	// First pass: validate every key and parse scalar/list/bool fields so
+	// explicit `rules:` entries can be applied last regardless of YAML key order.
+	var rulesEntry *frontmatter.MapEntry
+	for i := range xk.Entries {
+		e := &xk.Entries[i]
+		if reason, forbidden := forbiddenPolicyKeys[e.Key]; forbidden {
+			addDiag(CodeInvalidPolicy, e.KeyLine, reason)
+			continue
+		}
+		kind, known := knownPolicyKeys[e.Key]
+		if !known {
+			addDiag(CodeUnknownPolicyKey, e.KeyLine, fmt.Sprintf("unknown x-knopher policy key %q", e.Key))
+			continue
+		}
+
+		switch kind {
+		case policyKeyString:
+			if v, ok := e.Value.AsString(); ok {
+				trimmed := strings.TrimSpace(v)
+				if trimmed == "" {
+					addDiag(CodeInvalidPolicy, e.KeyLine, fmt.Sprintf("x-knopher.%s must be a non-empty string", e.Key))
+					continue
+				}
+				if e.Key == "require_version" {
+					p.RequireVersion = trimmed
+				}
+			} else {
+				addDiag(CodeInvalidPolicy, e.KeyLine, fmt.Sprintf("x-knopher.%s must be a quoted string, found %s", e.Key, e.Value.TypeName()))
+			}
+
+		case policyKeyStringList:
+			vals := parsePolicyStringList(docPath, e, &diags)
+			switch e.Key {
+			case "require_root_fields":
+				p.RequireRootFields = vals
+			case "require_fields":
+				p.RequireFields = vals
+			case "forbid_fields":
+				p.ForbidFields = vals
+			case "require_headings":
+				p.RequireHeadings = vals
+			}
+
+		case policyKeyBool:
+			if e.Value == nil || e.Value.Kind != frontmatter.KindScalar || e.Value.ScalarKind != frontmatter.ScalarBool {
+				addDiag(CodeInvalidPolicy, e.KeyLine, fmt.Sprintf("x-knopher.%s must be a boolean, found %s", e.Key, e.Value.TypeName()))
+				continue
+			}
+			val := e.Value.BoolVal
+			if e.Key == "fail_on_unresolved" {
+				p.FailOnUnresolved = val
+				lvl := RuleWarning
+				if val {
+					lvl = RuleError
+				}
+				for _, code := range unresolvedRuleCodes {
+					p.SetRule(code, lvl)
+				}
+				continue
+			}
+			for _, b := range optInBoolBindings {
+				if b.key == e.Key {
+					b.set(&p, val)
+					if val {
+						p.SetRule(b.code, RuleWarning)
+					} else {
+						p.SetRule(b.code, RuleOff)
+					}
+					break
+				}
+			}
+
+		case policyKeyRulesMap:
+			rulesEntry = e
+		}
+	}
+
+	// Second pass: apply explicit `rules:` overrides on top of boolean shortcuts.
+	if rulesEntry != nil && !isNullNode(rulesEntry.Value) {
+		if rulesEntry.Value.Kind != frontmatter.KindMapping {
+			addDiag(CodeInvalidPolicy, rulesEntry.KeyLine, fmt.Sprintf("x-knopher.rules must be a YAML mapping, found %s", rulesEntry.Value.TypeName()))
+		} else {
+			for i := range rulesEntry.Value.Entries {
+				re := &rulesEntry.Value.Entries[i]
+				if !IsKnownRuleCode(re.Key) {
+					addDiag(CodeUnknownPolicyKey, re.KeyLine, fmt.Sprintf("unknown rule code %q in x-knopher.rules", re.Key))
+					continue
+				}
+				rawLvl, ok := re.Value.AsString()
+				if !ok {
+					addDiag(CodeInvalidPolicy, re.KeyLine, fmt.Sprintf("x-knopher.rules.%s must be a string (off, warning, or error), found %s", re.Key, re.Value.TypeName()))
+					continue
+				}
+				lvl, valid := ParseRuleLevel(rawLvl)
+				if !valid {
+					addDiag(CodeInvalidPolicy, re.KeyLine, fmt.Sprintf("invalid level %q for x-knopher.rules.%s (expected off, warning, or error)", rawLvl, re.Key))
+					continue
+				}
+				if lvl == RuleOff && (re.Key == CodeInvalidPolicy || re.Key == CodeUnknownPolicyKey) {
+					addDiag(CodeInvalidPolicy, re.KeyLine, fmt.Sprintf("x-knopher.rules cannot disable %s", re.Key))
+					continue
+				}
+				p.SetRule(re.Key, lvl)
+			}
+		}
+	}
+
+	syncLegacyPolicyBools(&p, p.normalizedRules())
+	return p, diags
+}
+
+func parsePolicyStringList(docPath string, e *frontmatter.MapEntry, diags *[]Diagnostic) []string {
+	if isNullNode(e.Value) {
+		return nil
+	}
+	if e.Value.Kind != frontmatter.KindSequence {
+		*diags = append(*diags, Diagnostic{
+			Code:     CodeInvalidPolicy,
+			Severity: SeverityWarning,
+			Path:     docPath,
+			Line:     e.KeyLine,
+			Message:  fmt.Sprintf("x-knopher.%s must be a YAML list of strings, found %s", e.Key, e.Value.TypeName()),
+		})
+		return nil
+	}
+	var out []string
+	for _, item := range e.Value.Items {
+		s, ok := item.AsString()
+		if !ok {
+			line := item.Line
+			if line == 0 {
+				line = e.KeyLine
+			}
+			*diags = append(*diags, Diagnostic{
+				Code:     CodeInvalidPolicy,
+				Severity: SeverityWarning,
+				Path:     docPath,
+				Line:     line,
+				Message:  fmt.Sprintf("x-knopher.%s entries must be strings, found %s", e.Key, item.TypeName()),
+			})
+			continue
+		}
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			line := item.Line
+			if line == 0 {
+				line = e.KeyLine
+			}
+			*diags = append(*diags, Diagnostic{
+				Code:     CodeInvalidPolicy,
+				Severity: SeverityWarning,
+				Path:     docPath,
+				Line:     line,
+				Message:  fmt.Sprintf("x-knopher.%s entries must be non-empty strings", e.Key),
+			})
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+// normalizedRules materializes a fresh map combining legacy boolean toggles
+// with explicit Rules overrides on p (with explicit Rules taking precedence).
+func (p Policy) normalizedRules() map[string]RuleLevel {
+	rules := make(map[string]RuleLevel, len(p.Rules)+len(optInBoolBindings)+len(unresolvedRuleCodes))
+	for _, b := range optInBoolBindings {
+		if b.get(p) {
+			rules[b.code] = RuleWarning
+		}
+	}
+	if p.FailOnUnresolved {
+		for _, code := range unresolvedRuleCodes {
+			rules[code] = RuleError
+		}
+	}
+	for code, lvl := range p.Rules {
+		if lvl.IsSet() {
+			rules[code] = lvl
+		}
+	}
+	return rules
+}
+
+func syncLegacyPolicyBools(p *Policy, rules map[string]RuleLevel) {
+	for _, b := range optInBoolBindings {
+		b.set(p, rules[b.code].Enabled())
+	}
+	allUnresolvedErr := len(unresolvedRuleCodes) > 0
+	for _, code := range unresolvedRuleCodes {
+		if rules[code] != RuleError {
+			allUnresolvedErr = false
+			break
+		}
+	}
+	p.FailOnUnresolved = allUnresolvedErr
+}
+
+// MergePolicy overlays caller/CLI policy options onto a base (bundle-declared)
+// policy. Explicit tri-state entries in overlay.Rules can disable (RuleOff),
+// downgrade (RuleWarning), or escalate (RuleError) individual rules from base
+// without disabling the rest of the bundle policy.
 func MergePolicy(base, overlay Policy) Policy {
-	out := base
+	out := Policy{
+		RequireVersion:    base.RequireVersion,
+		RequireRootFields: appendUniqueStrings(nil, base.RequireRootFields),
+		RequireFields:     appendUniqueStrings(nil, base.RequireFields),
+		ForbidFields:      appendUniqueStrings(nil, base.ForbidFields),
+		RequireHeadings:   appendUniqueStrings(nil, base.RequireHeadings),
+	}
 	if overlay.RequireVersion != "" {
 		out.RequireVersion = overlay.RequireVersion
 	}
@@ -93,37 +576,33 @@ func MergePolicy(base, overlay Policy) Policy {
 	out.RequireFields = appendUniqueStrings(out.RequireFields, overlay.RequireFields)
 	out.ForbidFields = appendUniqueStrings(out.ForbidFields, overlay.ForbidFields)
 	out.RequireHeadings = appendUniqueStrings(out.RequireHeadings, overlay.RequireHeadings)
-	if overlay.RequireExtensionPrefix {
-		out.RequireExtensionPrefix = true
-	}
-	if overlay.CheckOrphans {
-		out.CheckOrphans = true
-	}
-	if overlay.CheckIndexCoverage {
-		out.CheckIndexCoverage = true
-	}
-	if overlay.WarnNonConcepts {
-		out.WarnNonConcepts = true
-	}
-	if overlay.FailOnUnresolved {
-		out.FailOnUnresolved = true
-	}
-	if overlay.CheckStale {
-		out.CheckStale = true
-	}
-	return out
-}
 
-func readStringList(n *frontmatter.Node) []string {
-	if n == nil || n.IsEmpty() {
-		return nil
-	}
-	var out []string
-	for _, item := range n.AsItems() {
-		if s, ok := item.AsString(); ok && strings.TrimSpace(s) != "" {
-			out = append(out, strings.TrimSpace(s))
+	mergedRules := base.normalizedRules()
+
+	// Apply overlay legacy boolean enables without accidentally downgrading an
+	// already-escalated RuleError from base.
+	for _, b := range optInBoolBindings {
+		if b.get(overlay) && !mergedRules[b.code].Enabled() {
+			mergedRules[b.code] = RuleWarning
 		}
 	}
+	if overlay.FailOnUnresolved {
+		for _, code := range unresolvedRuleCodes {
+			mergedRules[code] = RuleError
+		}
+	}
+
+	// Explicit overlay.Rules always win (enable, disable, downgrade, or escalate).
+	for code, lvl := range overlay.Rules {
+		if lvl.IsSet() {
+			mergedRules[code] = lvl
+		}
+	}
+
+	if len(mergedRules) > 0 {
+		out.Rules = mergedRules
+	}
+	syncLegacyPolicyBools(&out, mergedRules)
 	return out
 }
 
@@ -145,22 +624,32 @@ func appendUniqueStrings(base, extra []string) []string {
 	return out
 }
 
-// applyPolicy evaluates all opt-in policy checks on b using b.EffectivePolicy.
+func applyRuleOverrides(diags []Diagnostic, rules map[string]RuleLevel) []Diagnostic {
+	if len(rules) == 0 || len(diags) == 0 {
+		return diags
+	}
+	out := make([]Diagnostic, 0, len(diags))
+	for _, d := range diags {
+		if lvl, ok := rules[d.Code]; ok && lvl.IsSet() {
+			if lvl == RuleOff {
+				continue
+			}
+			d.Severity = lvl.Severity(d.Severity)
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// applyPolicy evaluates all opt-in policy checks and per-rule severity
+// overrides on b using b.EffectivePolicy.
 func (b *Bundle) applyPolicy() {
 	p := b.EffectivePolicy
+	rules := p.normalizedRules()
 
-	// 1. Optional --fail-on-unresolved: promote unresolved link/fragment/path warnings to errors.
-	if p.FailOnUnresolved {
-		for i := range b.Diagnostics {
-			switch b.Diagnostics[i].Code {
-			case CodeUnresolvedLink, CodeUnresolvedFragment, CodeUnresolvedPath, CodeDanglingSupersededBy:
-				b.Diagnostics[i].Severity = SeverityError
-			}
-		}
-	}
-
-	// 2. Optional --check-stale: emit okf/stale-concept warnings for stale concepts (decoupled from default validate).
-	if p.CheckStale {
+	// 1. Opt-in --check-stale: emit okf/stale-concept for valid stale concepts (decoupled from default validate).
+	if lvl := rules[CodeStaleConcept]; lvl.Enabled() {
+		sev := lvl.Severity(SeverityWarning)
 		for _, c := range b.Concepts {
 			if c.Stale && !c.StaleMalformed {
 				line := 1
@@ -175,7 +664,7 @@ func (b *Bundle) applyPolicy() {
 				}
 				b.Diagnostics = append(b.Diagnostics, Diagnostic{
 					Code:     CodeStaleConcept,
-					Severity: SeverityWarning,
+					Severity: sev,
 					Path:     c.Path,
 					Line:     line,
 					Message:  msg,
@@ -186,19 +675,20 @@ func (b *Bundle) applyPolicy() {
 
 	rootIdx := b.DocByPath["index.md"]
 
-	// 3. --require-version: require bundle-root index.md declaring exact okf_version.
-	if p.RequireVersion != "" {
+	// 2. --require-version: require bundle-root index.md declaring exact okf_version.
+	if p.RequireVersion != "" && rules[CodePolicyVersionMismatch] != RuleOff {
+		sev := rules[CodePolicyVersionMismatch].Severity(SeverityError)
 		if rootIdx == nil {
 			b.Diagnostics = append(b.Diagnostics, Diagnostic{
 				Code:     CodePolicyVersionMismatch,
-				Severity: SeverityError,
+				Severity: sev,
 				Path:     ".",
 				Message:  fmt.Sprintf("bundle root index.md is required to declare okf_version: %q", p.RequireVersion),
 			})
 		} else if !rootIdx.HasFrontmatter || rootIdx.Frontmatter == nil {
 			b.Diagnostics = append(b.Diagnostics, Diagnostic{
 				Code:     CodePolicyVersionMismatch,
-				Severity: SeverityError,
+				Severity: sev,
 				Path:     "index.md",
 				Line:     1,
 				Message:  fmt.Sprintf("index.md must declare okf_version: %q", p.RequireVersion),
@@ -212,7 +702,7 @@ func (b *Bundle) applyPolicy() {
 				}
 				b.Diagnostics = append(b.Diagnostics, Diagnostic{
 					Code:     CodePolicyVersionMismatch,
-					Severity: SeverityError,
+					Severity: sev,
 					Path:     "index.md",
 					Line:     verLine,
 					Message:  fmt.Sprintf("okf_version must be quoted string %q", p.RequireVersion),
@@ -221,13 +711,14 @@ func (b *Bundle) applyPolicy() {
 		}
 	}
 
-	// 4. --require-root-field: require fields on bundle-root index.md.
-	if len(p.RequireRootFields) > 0 {
+	// 3. --require-root-field: require fields on bundle-root index.md.
+	if len(p.RequireRootFields) > 0 && rules[CodePolicyMissingRootField] != RuleOff {
+		sev := rules[CodePolicyMissingRootField].Severity(SeverityWarning)
 		for _, field := range p.RequireRootFields {
 			if rootIdx == nil || rootIdx.Frontmatter == nil {
 				b.Diagnostics = append(b.Diagnostics, Diagnostic{
 					Code:     CodePolicyMissingRootField,
-					Severity: SeverityWarning,
+					Severity: sev,
 					Path:     "index.md",
 					Line:     1,
 					Message:  fmt.Sprintf("bundle root index.md is missing required field %q", field),
@@ -238,7 +729,7 @@ func (b *Bundle) applyPolicy() {
 			if !ok || n.IsEmpty() {
 				b.Diagnostics = append(b.Diagnostics, Diagnostic{
 					Code:     CodePolicyMissingRootField,
-					Severity: SeverityWarning,
+					Severity: sev,
 					Path:     "index.md",
 					Line:     1,
 					Message:  fmt.Sprintf("bundle root index.md is missing required field %q", field),
@@ -247,13 +738,15 @@ func (b *Bundle) applyPolicy() {
 		}
 	}
 
-	// 5. --require-extension-prefix on root index.md.
-	if p.RequireExtensionPrefix && rootIdx != nil && rootIdx.Frontmatter != nil {
+	// 4. --require-extension-prefix on root index.md.
+	extPrefixLvl := rules[CodePolicyUnprefixedExtensionKey]
+	if extPrefixLvl.Enabled() && rootIdx != nil && rootIdx.Frontmatter != nil {
+		sev := extPrefixLvl.Severity(SeverityWarning)
 		for _, e := range rootIdx.Frontmatter.Entries {
 			if !knownRootIndexKeys[e.Key] && !strings.HasPrefix(e.Key, "x-") {
 				b.Diagnostics = append(b.Diagnostics, Diagnostic{
 					Code:     CodePolicyUnprefixedExtensionKey,
-					Severity: SeverityWarning,
+					Severity: sev,
 					Path:     "index.md",
 					Line:     e.KeyLine,
 					Message:  fmt.Sprintf("unknown bundle metadata key %q should use an x- extension prefix", e.Key),
@@ -262,8 +755,9 @@ func (b *Bundle) applyPolicy() {
 		}
 	}
 
-	// 6. --warn-non-concepts: warn on non-reserved .md files without frontmatter/type.
-	if p.WarnNonConcepts {
+	// 5. --warn-non-concepts: warn on non-reserved .md files without frontmatter/type.
+	if lvl := rules[CodePolicyNonConcept]; lvl.Enabled() {
+		sev := lvl.Severity(SeverityWarning)
 		for _, doc := range b.Docs {
 			if doc.Kind == DocOther && !doc.ParseErr {
 				// Avoid duplicating okf/non-string-field if type was present with wrong type.
@@ -276,7 +770,7 @@ func (b *Bundle) applyPolicy() {
 				}
 				b.Diagnostics = append(b.Diagnostics, Diagnostic{
 					Code:     CodePolicyNonConcept,
-					Severity: SeverityWarning,
+					Severity: sev,
 					Path:     doc.Path,
 					Line:     1,
 					Message:  "Markdown file is not a concept (missing frontmatter or 'type')",
@@ -292,57 +786,70 @@ func (b *Bundle) applyPolicy() {
 		raw   string
 	}
 	var headingReqs []headingReq
-	for _, raw := range p.RequireHeadings {
-		lvl := 0
-		txt := strings.TrimSpace(raw)
-		if strings.HasPrefix(txt, "#") {
-			n := 0
-			for n < len(txt) && txt[n] == '#' && n < 6 {
-				n++
+	if rules[CodePolicyMissingHeading] != RuleOff {
+		for _, raw := range p.RequireHeadings {
+			lvl := 0
+			txt := strings.TrimSpace(raw)
+			if strings.HasPrefix(txt, "#") {
+				n := 0
+				for n < len(txt) && txt[n] == '#' && n < 6 {
+					n++
+				}
+				if n > 0 && n < len(txt) && (txt[n] == ' ' || txt[n] == '\t') {
+					lvl = n
+					txt = strings.TrimSpace(txt[n:])
+				}
 			}
-			if n > 0 && n < len(txt) && (txt[n] == ' ' || txt[n] == '\t') {
-				lvl = n
-				txt = strings.TrimSpace(txt[n:])
+			if txt != "" {
+				headingReqs = append(headingReqs, headingReq{level: lvl, text: txt, raw: raw})
 			}
-		}
-		if txt != "" {
-			headingReqs = append(headingReqs, headingReq{level: lvl, text: txt, raw: raw})
 		}
 	}
 
-	// 7. Per-concept policy checks.
+	// 6. Per-concept policy checks.
+	missingFieldSev := rules[CodePolicyMissingField].Severity(SeverityWarning)
+	forbidFieldSev := rules[CodePolicyForbiddenField].Severity(SeverityError)
+	missingHeadingSev := rules[CodePolicyMissingHeading].Severity(SeverityWarning)
+	extPrefixSev := extPrefixLvl.Severity(SeverityWarning)
+	orphanLvl := rules[CodePolicyOrphan]
+	orphanSev := orphanLvl.Severity(SeverityWarning)
+
 	for _, c := range b.Concepts {
-		for _, field := range p.RequireFields {
-			n, _, ok := c.Frontmatter.LookupPath(field)
-			if !ok || n.IsEmpty() {
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
-					Code:     CodePolicyMissingField,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     1,
-					Message:  fmt.Sprintf("missing required frontmatter field %q", field),
-				})
+		if rules[CodePolicyMissingField] != RuleOff {
+			for _, field := range p.RequireFields {
+				n, _, ok := c.Frontmatter.LookupPath(field)
+				if !ok || n.IsEmpty() {
+					b.Diagnostics = append(b.Diagnostics, Diagnostic{
+						Code:     CodePolicyMissingField,
+						Severity: missingFieldSev,
+						Path:     c.Path,
+						Line:     1,
+						Message:  fmt.Sprintf("missing required frontmatter field %q", field),
+					})
+				}
 			}
 		}
 
-		for _, field := range p.ForbidFields {
-			if _, line, ok := c.Frontmatter.LookupPath(field); ok {
-				b.Diagnostics = append(b.Diagnostics, Diagnostic{
-					Code:     CodePolicyForbiddenField,
-					Severity: SeverityError,
-					Path:     c.Path,
-					Line:     line,
-					Message:  fmt.Sprintf("forbidden frontmatter field %q is present", field),
-				})
+		if rules[CodePolicyForbiddenField] != RuleOff {
+			for _, field := range p.ForbidFields {
+				if _, line, ok := c.Frontmatter.LookupPath(field); ok {
+					b.Diagnostics = append(b.Diagnostics, Diagnostic{
+						Code:     CodePolicyForbiddenField,
+						Severity: forbidFieldSev,
+						Path:     c.Path,
+						Line:     line,
+						Message:  fmt.Sprintf("forbidden frontmatter field %q is present", field),
+					})
+				}
 			}
 		}
 
-		if p.RequireExtensionPrefix && c.Frontmatter != nil {
+		if extPrefixLvl.Enabled() && c.Frontmatter != nil {
 			for _, e := range c.Frontmatter.Entries {
 				if !knownConceptKeys[e.Key] && !strings.HasPrefix(e.Key, "x-") {
 					b.Diagnostics = append(b.Diagnostics, Diagnostic{
 						Code:     CodePolicyUnprefixedExtensionKey,
-						Severity: SeverityWarning,
+						Severity: extPrefixSev,
 						Path:     c.Path,
 						Line:     e.KeyLine,
 						Message:  fmt.Sprintf("unknown frontmatter key %q should use an x- extension prefix", e.Key),
@@ -362,7 +869,7 @@ func (b *Bundle) applyPolicy() {
 			if !found {
 				b.Diagnostics = append(b.Diagnostics, Diagnostic{
 					Code:     CodePolicyMissingHeading,
-					Severity: SeverityWarning,
+					Severity: missingHeadingSev,
 					Path:     c.Path,
 					Message:  fmt.Sprintf("missing required heading %q", hr.raw),
 				})
@@ -370,18 +877,19 @@ func (b *Bundle) applyPolicy() {
 		}
 
 		// --check-orphans uses document-level inbound edges (so links from index.md count!).
-		if p.CheckOrphans && len(b.DocInbound[c.Path]) == 0 {
+		if orphanLvl.Enabled() && len(b.DocInbound[c.Path]) == 0 {
 			b.Diagnostics = append(b.Diagnostics, Diagnostic{
 				Code:     CodePolicyOrphan,
-				Severity: SeverityWarning,
+				Severity: orphanSev,
 				Path:     c.Path,
 				Message:  "orphan concept (no bundle document links to it)",
 			})
 		}
 	}
 
-	// 8. --check-index-coverage: every concept in directory D must be linked from D/index.md when present.
-	if p.CheckIndexCoverage {
+	// 7. --check-index-coverage: every concept in directory D must be linked from D/index.md when present.
+	if idxLvl := rules[CodePolicyUnindexedConcept]; idxLvl.Enabled() {
+		sev := idxLvl.Severity(SeverityWarning)
 		for _, doc := range b.Docs {
 			if doc.Kind != DocIndex {
 				continue
@@ -402,7 +910,7 @@ func (b *Bundle) applyPolicy() {
 				if cDir == idxDir && !linked[c.Path] {
 					b.Diagnostics = append(b.Diagnostics, Diagnostic{
 						Code:     CodePolicyUnindexedConcept,
-						Severity: SeverityWarning,
+						Severity: sev,
 						Path:     doc.Path,
 						Message:  fmt.Sprintf("index does not link concept %s", c.Path),
 					})
@@ -410,6 +918,10 @@ func (b *Bundle) applyPolicy() {
 			}
 		}
 	}
+
+	// 8. Apply per-rule tri-state and severity overrides across all diagnostics
+	// (including FailOnUnresolved escalations and any caller/bundle rules: overrides).
+	b.Diagnostics = applyRuleOverrides(b.Diagnostics, rules)
 }
 
 func readOSFileBounded(absPath string, maxBytes int64) ([]byte, bool, error) {

@@ -39,7 +39,10 @@ type LoadOptions struct {
 
 // ParseOptions configures in-memory single-document parsing via ParseDocumentBytes.
 type ParseOptions struct {
-	VersionMode  VersionMode
+	VersionMode VersionMode
+	// SpecVersion optionally supplies a structured specification version.
+	// When non-nil, it takes precedence over VersionMode.
+	SpecVersion  *SpecVersion
 	AsOf         time.Time
 	SkipBodyScan bool
 }
@@ -79,9 +82,12 @@ func LoadContext(ctx context.Context, rootDir string, opts LoadOptions) (*Bundle
 	}
 	defer root.Close()
 
+	defaultSpecVer := ParseSpecVersion("")
 	b := &Bundle{
 		RootDir:            rootDir,
 		AsOf:               opts.AsOf,
+		VersionMode:        defaultSpecVer.Mode(),
+		SpecVersion:        defaultSpecVer,
 		DocByPath:          make(map[string]*Document),
 		ConceptByPath:      make(map[string]*Concept),
 		Files:              make(map[string]bool),
@@ -102,10 +108,10 @@ func LoadContext(ctx context.Context, rootDir string, opts LoadOptions) (*Bundle
 				return err
 			}
 			b.Diagnostics = append(b.Diagnostics, Diagnostic{
-				Code:     CodeSymlinkBroken,
-				Severity: SeverityWarning,
+				Code:     CodeIOError,
+				Severity: SeverityError,
 				Path:     relPath,
-				Message:  fmt.Sprintf("cannot read entry: %v", err),
+				Message:  fmt.Sprintf("cannot read directory entry: %v", err),
 			})
 			return nil
 		}
@@ -242,19 +248,21 @@ func LoadContext(ctx context.Context, rootDir string, opts LoadOptions) (*Bundle
 			})
 		} else if err != nil {
 			b.Diagnostics = append(b.Diagnostics, Diagnostic{
-				Code:     frontmatter.CodeSyntaxError,
+				Code:     CodeIOError,
 				Severity: SeverityError,
 				Path:     "index.md",
-				Line:     1,
 				Message:  fmt.Sprintf("cannot read index.md: %v", err),
 			})
 		} else {
-			rootDoc, meta, mode, rootDiags := parseRootIndexBytes(raw, false)
+			rootDoc, meta, specVer, rootDiags := parseRootIndexBytes(raw, false)
 			b.Meta = meta
-			b.VersionMode = mode
+			b.SpecVersion = specVer
+			b.VersionMode = specVer.Mode()
 			b.Diagnostics = append(b.Diagnostics, rootDiags...)
 			if !opts.NoPolicy && rootDoc.HasFrontmatter && rootDoc.Frontmatter != nil {
-				bundlePolicy = ParsePolicyFromRootIndex(rootDoc.Frontmatter)
+				var policyDiags []Diagnostic
+				bundlePolicy, policyDiags = ParsePolicy(rootDoc)
+				b.Diagnostics = append(b.Diagnostics, policyDiags...)
 			}
 			b.Docs = append(b.Docs, rootDoc)
 			b.DocByPath["index.md"] = rootDoc
@@ -302,7 +310,7 @@ func LoadContext(ctx context.Context, rootDir string, opts LoadOptions) (*Bundle
 						return
 					}
 					p := mdFiles[idx]
-					doc, diags := parseMarkdownFile(root, p, b.VersionMode, b.AsOf, opts.SkipBodyScan, maxFileBytes)
+					doc, diags := parseMarkdownFile(root, p, b.SpecVersion, b.AsOf, opts.SkipBodyScan, maxFileBytes)
 					results[idx] = fileResult{doc: doc, diagnostics: diags}
 				}
 			})
@@ -395,50 +403,6 @@ func resolveCanonicalSymlink(
 		}
 	}
 	return "", false
-}
-
-func parseBundleMeta(root *frontmatter.Node) (BundleMeta, VersionMode, []Diagnostic) {
-	var meta BundleMeta
-	var diags []Diagnostic
-
-	if e, ok := root.Lookup("okf_version"); ok && !e.Value.IsEmpty() {
-		if v, ok := e.Value.AsString(); ok {
-			meta.OKFVersion = strings.TrimSpace(v)
-		} else {
-			if txt, ok := e.Value.ScalarText(); ok {
-				meta.OKFVersion = strings.TrimSpace(txt)
-			}
-			diags = append(diags, Diagnostic{
-				Code:     CodeNonStringField,
-				Severity: SeverityWarning,
-				Path:     "index.md",
-				Line:     e.KeyLine,
-				Message:  fmt.Sprintf("okf_version reads as %s, not a string; quote it (e.g. okf_version: \"0.3\")", e.Value.TypeName()),
-			})
-		}
-	}
-	if v, ok := root.Get("title").AsString(); ok {
-		meta.Title = strings.TrimSpace(v)
-	}
-	if v, ok := root.Get("description").AsString(); ok {
-		meta.Description = strings.TrimSpace(v)
-	}
-	if v, ok := root.Get("license").AsString(); ok {
-		meta.License = strings.TrimSpace(v)
-	}
-
-	mode := classifyVersion(meta.OKFVersion)
-	return meta, mode, diags
-}
-
-func classifyVersion(v string) VersionMode {
-	if v == "" {
-		return VersionUnversioned
-	}
-	if v == "0.1" || v == "0.2" || strings.HasPrefix(v, "0.1.") || strings.HasPrefix(v, "0.2.") {
-		return VersionLegacy
-	}
-	return Version03
 }
 
 func readFileBounded(root *os.Root, relPath string, maxBytes int64) ([]byte, bool, error) {
@@ -538,7 +502,7 @@ func readBounded(f *os.File, maxBytes int64) ([]byte, bool, error) {
 	}
 }
 
-func parseRootIndexBytes(raw []byte, skipBodyScan bool) (*Document, BundleMeta, VersionMode, []Diagnostic) {
+func parseRootIndexBytes(raw []byte, skipBodyScan bool) (*Document, BundleMeta, SpecVersion, []Diagnostic) {
 	fmDoc, fmErr := frontmatter.Parse(raw)
 	rootDoc := &Document{
 		Path:     "index.md",
@@ -546,7 +510,7 @@ func parseRootIndexBytes(raw []byte, skipBodyScan bool) (*Document, BundleMeta, 
 		RawBytes: raw,
 	}
 	var meta BundleMeta
-	mode := VersionUnversioned
+	specVer := ParseSpecVersion("")
 	var diags []Diagnostic
 	if fmErr != nil {
 		rootDoc.ParseErr = true
@@ -554,7 +518,7 @@ func parseRootIndexBytes(raw []byte, skipBodyScan bool) (*Document, BundleMeta, 
 		if !skipBodyScan {
 			rootDoc.Scan = mdscan.Scan(raw, 0, 1)
 		}
-		return rootDoc, meta, mode, diags
+		return rootDoc, meta, specVer, diags
 	}
 	rootDoc.HasFrontmatter = fmDoc.HasFrontmatter
 	rootDoc.Frontmatter = fmDoc.Root
@@ -565,10 +529,10 @@ func parseRootIndexBytes(raw []byte, skipBodyScan bool) (*Document, BundleMeta, 
 	}
 	if fmDoc.HasFrontmatter && fmDoc.Root != nil {
 		var metaDiags []Diagnostic
-		meta, mode, metaDiags = parseBundleMeta(fmDoc.Root)
+		meta, specVer, metaDiags = parseBundleMeta(fmDoc.Root)
 		diags = append(diags, metaDiags...)
 	}
-	return rootDoc, meta, mode, diags
+	return rootDoc, meta, specVer, diags
 }
 
 // ParseDocumentBytes parses and validates a single Markdown document in memory
@@ -592,18 +556,23 @@ func ParseDocumentBytes(relPath string, raw []byte, opts ParseOptions) (*Documen
 		asOf = asOf.UTC()
 	}
 
+	specVer := SpecVersionFromMode(opts.VersionMode)
+	if opts.SpecVersion != nil {
+		specVer = *opts.SpecVersion
+	}
+
 	var doc *Document
 	var diags []Diagnostic
 	if normPath == "index.md" {
 		doc, _, _, diags = parseRootIndexBytes(raw, opts.SkipBodyScan)
 	} else {
-		doc, diags = parseDocumentBytes(normPath, raw, opts.VersionMode, asOf, opts.SkipBodyScan)
+		doc, diags = parseDocumentBytes(normPath, raw, specVer, asOf, opts.SkipBodyScan)
 	}
 	SortDiagnostics(diags)
 	return doc, diags
 }
 
-func parseMarkdownFile(root *os.Root, relPath string, mode VersionMode, asOf time.Time, skipBodyScan bool, maxFileBytes int64) (*Document, []Diagnostic) {
+func parseMarkdownFile(root *os.Root, relPath string, specVer SpecVersion, asOf time.Time, skipBodyScan bool, maxFileBytes int64) (*Document, []Diagnostic) {
 	raw, tooLarge, err := readFileBounded(root, relPath, maxFileBytes)
 	if tooLarge {
 		return nil, []Diagnostic{{
@@ -616,17 +585,16 @@ func parseMarkdownFile(root *os.Root, relPath string, mode VersionMode, asOf tim
 	}
 	if err != nil {
 		return nil, []Diagnostic{{
-			Code:     frontmatter.CodeSyntaxError,
+			Code:     CodeIOError,
 			Severity: SeverityError,
 			Path:     relPath,
-			Line:     1,
 			Message:  fmt.Sprintf("cannot read file: %v", err),
 		}}
 	}
-	return parseDocumentBytes(relPath, raw, mode, asOf, skipBodyScan)
+	return parseDocumentBytes(relPath, raw, specVer, asOf, skipBodyScan)
 }
 
-func parseDocumentBytes(relPath string, raw []byte, mode VersionMode, asOf time.Time, skipBodyScan bool) (*Document, []Diagnostic) {
+func parseDocumentBytes(relPath string, raw []byte, specVer SpecVersion, asOf time.Time, skipBodyScan bool) (*Document, []Diagnostic) {
 
 	base := path.Base(relPath)
 	fmDoc, fmErr := frontmatter.Parse(raw)
@@ -759,7 +727,7 @@ func parseDocumentBytes(relPath string, raw []byte, mode VersionMode, asOf time.
 	}
 
 	if !fmDoc.HasFrontmatter || fmDoc.Root == nil {
-		if mode == VersionLegacy {
+		if specVer.RequiresConceptType() {
 			return doc, []Diagnostic{{
 				Code:     CodeMissingType,
 				Severity: SeverityError,
@@ -773,7 +741,7 @@ func parseDocumentBytes(relPath string, raw []byte, mode VersionMode, asOf time.
 
 	typeEntry, hasTypeKey := fmDoc.Root.Lookup("type")
 	if !hasTypeKey || typeEntry.Value.IsEmpty() {
-		if mode == VersionLegacy {
+		if specVer.RequiresConceptType() {
 			return doc, []Diagnostic{{
 				Code:     CodeMissingType,
 				Severity: SeverityError,
@@ -798,7 +766,7 @@ func parseDocumentBytes(relPath string, raw []byte, mode VersionMode, asOf time.
 		}}
 	}
 	if typeVal == "" {
-		if mode == VersionLegacy {
+		if specVer.RequiresConceptType() {
 			return doc, []Diagnostic{{
 				Code:     CodeMissingType,
 				Severity: SeverityError,
@@ -827,603 +795,8 @@ func parseDocumentBytes(relPath string, raw []byte, mode VersionMode, asOf time.
 	doc.Concept = c
 
 	var diags []Diagnostic
-	extractConceptFields(c, fmDoc.Root, mode, asOf, &diags)
+	extractConceptFields(c, fmDoc.Root, specVer, asOf, &diags)
 	return doc, diags
-}
-
-func extractConceptFields(c *Concept, root *frontmatter.Node, mode VersionMode, asOf time.Time, diags *[]Diagnostic) {
-	// Strict string fields with type diagnostics per OKF §4 / §11.2.
-	if e, ok := root.Lookup("title"); ok && !e.Value.IsEmpty() {
-		if v, ok := e.Value.AsString(); ok {
-			c.Title = strings.TrimSpace(v)
-		} else {
-			*diags = append(*diags, Diagnostic{
-				Code:     CodeNonStringField,
-				Severity: SeverityWarning,
-				Path:     c.Path,
-				Line:     e.KeyLine,
-				Message:  fmt.Sprintf("title reads as %s, not a string; quote it", e.Value.TypeName()),
-			})
-		}
-	}
-	if e, ok := root.Lookup("description"); ok && !e.Value.IsEmpty() {
-		if v, ok := e.Value.AsString(); ok {
-			c.Description = strings.TrimSpace(v)
-		} else {
-			*diags = append(*diags, Diagnostic{
-				Code:     CodeNonStringField,
-				Severity: SeverityWarning,
-				Path:     c.Path,
-				Line:     e.KeyLine,
-				Message:  fmt.Sprintf("description reads as %s, not a string; quote it", e.Value.TypeName()),
-			})
-		}
-	}
-	if e, ok := root.Lookup("resource"); ok && !e.Value.IsEmpty() {
-		if v, ok := e.Value.AsString(); ok && strings.TrimSpace(v) != "" {
-			c.Resource = strings.TrimSpace(v)
-			c.pathRefs = append(c.pathRefs, pathFieldRef{kind: EdgeResource, raw: c.Resource, line: e.KeyLine})
-		} else {
-			*diags = append(*diags, Diagnostic{
-				Code:     CodeNonStringField,
-				Severity: SeverityWarning,
-				Path:     c.Path,
-				Line:     e.KeyLine,
-				Message:  fmt.Sprintf("resource holds a path or URI; it reads as %s", e.Value.TypeName()),
-			})
-		}
-	}
-
-	// tags (§4.1 & §11.2 rule 2: accept single scalar as 1-item list without comma-splitting, with spec warning).
-	if e, ok := root.Lookup("tags"); ok && !e.Value.IsEmpty() {
-		if e.Value.Kind == frontmatter.KindScalar {
-			if v, ok := e.Value.AsString(); ok && strings.TrimSpace(v) != "" {
-				c.Tags = append(c.Tags, strings.TrimSpace(v))
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeScalarTags,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     e.KeyLine,
-					Message:  "write tags as a YAML list; a scalar reads as one tag",
-				})
-			} else {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeNonStringField,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     e.KeyLine,
-					Message:  fmt.Sprintf("tags must be a list of strings, found %s", e.Value.TypeName()),
-				})
-			}
-		} else if e.Value.Kind == frontmatter.KindSequence {
-			nonStringWarned := false
-			for _, item := range e.Value.Items {
-				if item.IsEmpty() {
-					continue
-				}
-				if v, ok := item.AsString(); ok && strings.TrimSpace(v) != "" {
-					c.Tags = append(c.Tags, strings.TrimSpace(v))
-				} else if txt, ok := item.ScalarText(); ok && strings.TrimSpace(txt) != "" {
-					c.Tags = append(c.Tags, strings.TrimSpace(txt))
-					if !nonStringWarned {
-						nonStringWarned = true
-						*diags = append(*diags, Diagnostic{
-							Code:     CodeNonStringField,
-							Severity: SeverityWarning,
-							Path:     c.Path,
-							Line:     item.Line,
-							Message:  fmt.Sprintf("tag reads as %s, not a string; quote it", item.TypeName()),
-						})
-					}
-				} else if !nonStringWarned {
-					nonStringWarned = true
-					*diags = append(*diags, Diagnostic{
-						Code:     CodeNonStringField,
-						Severity: SeverityWarning,
-						Path:     c.Path,
-						Line:     item.Line,
-						Message:  fmt.Sprintf("tag must be a string, found %s", item.TypeName()),
-					})
-				}
-			}
-		} else {
-			*diags = append(*diags, Diagnostic{
-				Code:     CodeNonStringField,
-				Severity: SeverityWarning,
-				Path:     c.Path,
-				Line:     e.KeyLine,
-				Message:  fmt.Sprintf("tags must be a YAML list of strings, found %s", e.Value.TypeName()),
-			})
-		}
-	}
-
-	// status (§5.4).
-	if e, ok := root.Lookup("status"); ok && !e.Value.IsEmpty() {
-		if v, ok := e.Value.AsString(); ok {
-			s := strings.TrimSpace(v)
-			if s != "" {
-				c.Status = s
-				switch s {
-				case "draft", "stable", "deprecated":
-					c.StatusKnown = true
-				default:
-					c.StatusKnown = false
-					*diags = append(*diags, Diagnostic{
-						Code:     CodeUnknownStatus,
-						Severity: SeverityWarning,
-						Path:     c.Path,
-						Line:     e.KeyLine,
-						Message:  fmt.Sprintf("unknown status value %q (expected draft, stable, or deprecated)", s),
-					})
-				}
-			}
-		} else {
-			if txt, ok := e.Value.ScalarText(); ok {
-				c.Status = txt
-			}
-			c.StatusKnown = false
-			*diags = append(*diags, Diagnostic{
-				Code:     CodeNonStringField,
-				Severity: SeverityWarning,
-				Path:     c.Path,
-				Line:     e.KeyLine,
-				Message:  fmt.Sprintf("status reads as %s, not a string; quote it", e.Value.TypeName()),
-			})
-		}
-	}
-
-	// superseded_by (§5.4).
-	if e, ok := root.Lookup("superseded_by"); ok && !e.Value.IsEmpty() {
-		if v, ok := e.Value.AsString(); ok && strings.TrimSpace(v) != "" {
-			c.SupersededByRaw = strings.TrimSpace(v)
-			c.SupersededByLine = e.KeyLine
-			if c.Status != "deprecated" {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeSupersededNotDeprecated,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     e.KeyLine,
-					Message:  fmt.Sprintf("superseded_by is set but status is %q (only meaningful with status: deprecated)", c.Status),
-				})
-			}
-			c.pathRefs = append(c.pathRefs, pathFieldRef{kind: EdgeSupersededBy, raw: c.SupersededByRaw, line: e.KeyLine})
-		} else {
-			*diags = append(*diags, Diagnostic{
-				Code:     CodeNonStringField,
-				Severity: SeverityWarning,
-				Path:     c.Path,
-				Line:     e.KeyLine,
-				Message:  fmt.Sprintf("superseded_by holds a path or URI; it reads as %s", e.Value.TypeName()),
-			})
-		}
-	}
-
-	// stale_after (§5.5 & §11.2: empty mapping {} is NOT empty, and unparseable stale_after is NEVER fresh).
-	if e, ok := root.Lookup("stale_after"); ok && !e.Value.IsEmpty() {
-		v, ok := e.Value.AsString()
-		if !ok {
-			c.Stale = true
-			c.StaleMalformed = true
-			if txt, hasTxt := e.Value.ScalarText(); hasTxt {
-				c.StaleAfterRaw = txt
-			}
-			*diags = append(*diags, Diagnostic{
-				Code:     CodeInvalidTimestamp,
-				Severity: SeverityWarning,
-				Path:     c.Path,
-				Line:     e.KeyLine,
-				Message:  fmt.Sprintf("malformed stale_after (%s): treated as stale", e.Value.TypeName()),
-			})
-		} else {
-			c.StaleAfterRaw = strings.TrimSpace(v)
-			ts, _, err := ParseTimestamp(c.StaleAfterRaw)
-			if err != nil {
-				c.Stale = true
-				c.StaleMalformed = true
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeInvalidTimestamp,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     e.KeyLine,
-					Message:  fmt.Sprintf("malformed stale_after timestamp %q: treated as stale", c.StaleAfterRaw),
-				})
-			} else {
-				c.StaleAfter = &ts
-				if !asOf.Before(ts) {
-					// Mark stale unconditionally for search/show/list/stats;
-					// okf/stale-concept diagnostic is gated by Policy.CheckStale so CI doesn't time-bomb.
-					c.Stale = true
-				}
-			}
-		}
-	}
-
-	// generated (§5.2 & §7) with v0.1 `timestamp` fallback (Appendix B.1).
-	if e, ok := root.Lookup("generated"); ok && !e.Value.IsEmpty() {
-		if e.Value.Kind != frontmatter.KindMapping {
-			*diags = append(*diags, Diagnostic{
-				Code:     CodeMissingRequiredField,
-				Severity: SeverityWarning,
-				Path:     c.Path,
-				Line:     e.KeyLine,
-				Message:  "generated must be a mapping with required 'by' key",
-			})
-		} else {
-			byNode := e.Value.Get("by")
-			byVal, hasBy := byNode.AsString()
-			byVal = strings.TrimSpace(byVal)
-			if !hasBy || byVal == "" {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeMissingRequiredField,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     e.KeyLine,
-					Message:  "generated is missing required 'by' key",
-				})
-			} else {
-				if !isValidActor(byVal) {
-					*diags = append(*diags, Diagnostic{
-						Code:     CodeInvalidActor,
-						Severity: SeverityWarning,
-						Path:     c.Path,
-						Line:     byNode.Line,
-						Message:  fmt.Sprintf("generated.by %q is not a valid OKF actor (<producer>/<version> or <scheme>:<id>)", byVal),
-					})
-				}
-				ev := &ActorEvent{By: byVal, Line: e.KeyLine}
-				if atEntry, hasAtKey := e.Value.Lookup("at"); hasAtKey && !atEntry.Value.IsEmpty() {
-					if atStr, ok := atEntry.Value.AsString(); ok && strings.TrimSpace(atStr) != "" {
-						ts, dateOnly, err := ParseTimestamp(atStr)
-						if err != nil {
-							*diags = append(*diags, Diagnostic{
-								Code:     CodeInvalidTimestamp,
-								Severity: SeverityWarning,
-								Path:     c.Path,
-								Line:     atEntry.KeyLine,
-								Message:  fmt.Sprintf("invalid generated.at timestamp %q", atStr),
-							})
-						} else {
-							ev.At = ts
-							ev.HasAt = true
-							if dateOnly {
-								*diags = append(*diags, Diagnostic{
-									Code:     CodeGeneratedDateOnly,
-									Severity: SeverityWarning,
-									Path:     c.Path,
-									Line:     atEntry.KeyLine,
-									Message:  "generated.at should use full RFC 3339 date-time rather than date-only (compared against verified[].at)",
-								})
-							}
-						}
-					} else {
-						*diags = append(*diags, Diagnostic{
-							Code:     CodeInvalidTimestamp,
-							Severity: SeverityWarning,
-							Path:     c.Path,
-							Line:     atEntry.KeyLine,
-							Message:  fmt.Sprintf("invalid generated.at (%s)", atEntry.Value.TypeName()),
-						})
-					}
-				}
-				c.Generated = ev
-			}
-		}
-	} else if mode != Version03 {
-		if e, ok := root.Lookup("timestamp"); ok && !e.Value.IsEmpty() {
-			if tsStr, ok := e.Value.AsString(); ok {
-				if ts, _, err := ParseTimestamp(tsStr); err == nil {
-					c.Generated = &ActorEvent{At: ts, HasAt: true, Line: e.KeyLine}
-				}
-			}
-		}
-	}
-
-	// verified (§5.2, §5.3, §7).
-	if e, ok := root.Lookup("verified"); ok && !e.Value.IsEmpty() {
-		for _, item := range e.Value.AsItems() {
-			if item.Kind != frontmatter.KindMapping {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeMissingRequiredField,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     item.Line,
-					Message:  "verified entry must be a mapping with 'by' and 'at'",
-				})
-				continue
-			}
-			byNode := item.Get("by")
-			byStr, hasBy := byNode.AsString()
-			byStr = strings.TrimSpace(byStr)
-			atEntry, hasAtKey := item.Lookup("at")
-			if !hasBy || byStr == "" || !hasAtKey || atEntry.Value.IsEmpty() {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeMissingRequiredField,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     item.Line,
-					Message:  "verified entry is missing required 'by' or 'at' key",
-				})
-				continue
-			}
-			if !isValidActor(byStr) {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeInvalidActor,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     byNode.Line,
-					Message:  fmt.Sprintf("verified.by %q is not a valid OKF actor (<producer>/<version> or <scheme>:<id>)", byStr),
-				})
-			}
-			atStr, ok := atEntry.Value.AsString()
-			if !ok {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeInvalidTimestamp,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     atEntry.KeyLine,
-					Message:  "verified.at must be a timestamp string",
-				})
-				continue
-			}
-			ts, _, err := ParseTimestamp(atStr)
-			if err != nil {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeInvalidTimestamp,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     atEntry.KeyLine,
-					Message:  fmt.Sprintf("invalid verified.at timestamp %q", atStr),
-				})
-				continue
-			}
-			c.Verified = append(c.Verified, ActorEvent{
-				By:    byStr,
-				At:    ts,
-				HasAt: true,
-				Line:  item.Line,
-			})
-		}
-	}
-
-	c.TrustTier = computeTrustTier(c.Generated, c.Verified)
-	c.VerifiedBeforeChange = len(c.Verified) > 0 && c.TrustTier == TrustUnverified
-
-	// usage_window sibling (§5.1).
-	if e, ok := root.Lookup("usage_window"); ok && !e.Value.IsEmpty() {
-		validateUsageWindow(c.Path, e.Value, diags)
-	}
-
-	// sources (§5.1 & §7).
-	if e, ok := root.Lookup("sources"); ok && !e.Value.IsEmpty() {
-		for _, item := range e.Value.AsItems() {
-			if item.Kind != frontmatter.KindMapping {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeMissingRequiredField,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     item.Line,
-					Message:  "sources entry must be a mapping with required 'resource' key",
-				})
-				continue
-			}
-			resEntry, hasRes := item.Lookup("resource")
-			if !hasRes || resEntry.Value.IsEmpty() {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeMissingRequiredField,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     item.Line,
-					Message:  "sources entry is missing required 'resource' key",
-				})
-				continue
-			}
-			resStr, ok := resEntry.Value.AsString()
-			resStr = strings.TrimSpace(resStr)
-			if !ok || resStr == "" {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeNonStringField,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     resEntry.KeyLine,
-					Message:  fmt.Sprintf("sources[].resource holds a path, URI, or scope descriptor; it reads as %s", resEntry.Value.TypeName()),
-				})
-				continue
-			}
-
-			src := Source{
-				Resource: resStr,
-				Line:     item.Line,
-			}
-			if v, ok := item.Get("id").AsString(); ok {
-				src.ID = strings.TrimSpace(v)
-			}
-			if v, ok := item.Get("title").AsString(); ok {
-				src.Title = strings.TrimSpace(v)
-			}
-			if authEntry, hasAuth := item.Lookup("author"); hasAuth && !authEntry.Value.IsEmpty() {
-				if v, ok := authEntry.Value.AsString(); ok {
-					src.Author = strings.TrimSpace(v)
-					if src.Author != "" && !isValidActor(src.Author) {
-						*diags = append(*diags, Diagnostic{
-							Code:     CodeInvalidActor,
-							Severity: SeverityWarning,
-							Path:     c.Path,
-							Line:     authEntry.KeyLine,
-							Message:  fmt.Sprintf("sources[].author %q is not a valid OKF actor", src.Author),
-						})
-					}
-				} else {
-					*diags = append(*diags, Diagnostic{
-						Code:     CodeInvalidActor,
-						Severity: SeverityWarning,
-						Path:     c.Path,
-						Line:     authEntry.KeyLine,
-						Message:  fmt.Sprintf("sources[].author reads as %s, expected actor string", authEntry.Value.TypeName()),
-					})
-				}
-			}
-			if ucNode := item.Get("usage_count"); ucNode != nil && ucNode.ScalarKind == frontmatter.ScalarInt {
-				src.UsageCount = ucNode.IntVal
-				src.HasUsageCount = true
-			}
-			if lmEntry, hasLM := item.Lookup("last_modified"); hasLM && !lmEntry.Value.IsEmpty() {
-				if lmStr, ok := lmEntry.Value.AsString(); ok && strings.TrimSpace(lmStr) != "" {
-					ts, _, err := ParseTimestamp(lmStr)
-					if err != nil {
-						*diags = append(*diags, Diagnostic{
-							Code:     CodeInvalidTimestamp,
-							Severity: SeverityWarning,
-							Path:     c.Path,
-							Line:     lmEntry.KeyLine,
-							Message:  fmt.Sprintf("invalid sources[].last_modified timestamp %q", lmStr),
-						})
-					} else {
-						src.LastModified = &ts
-					}
-				} else {
-					*diags = append(*diags, Diagnostic{
-						Code:     CodeInvalidTimestamp,
-						Severity: SeverityWarning,
-						Path:     c.Path,
-						Line:     lmEntry.KeyLine,
-						Message:  fmt.Sprintf("invalid sources[].last_modified (%s)", lmEntry.Value.TypeName()),
-					})
-				}
-			}
-			if uw := item.Get("usage_window"); uw != nil && !uw.IsEmpty() {
-				validateUsageWindow(c.Path, uw, diags)
-			}
-
-			c.Sources = append(c.Sources, src)
-			c.pathRefs = append(c.pathRefs, pathFieldRef{
-				kind:  EdgeSourcesResource,
-				raw:   resStr,
-				line:  resEntry.KeyLine,
-				scope: true,
-			})
-		}
-	}
-
-	// Attested Computation fields (§10.2).
-	if v, ok := root.Get("runtime").AsString(); ok {
-		c.Runtime = strings.TrimSpace(v)
-	}
-	if c.Type == "Attested Computation" && c.Runtime == "" {
-		*diags = append(*diags, Diagnostic{
-			Code:     CodeMissingRuntime,
-			Severity: SeverityWarning,
-			Path:     c.Path,
-			Line:     1,
-			Message:  "Attested Computation requires a 'runtime' field",
-		})
-	}
-	if e, ok := root.Lookup("computation"); ok && !e.Value.IsEmpty() {
-		if v, ok := e.Value.AsString(); ok && strings.TrimSpace(v) != "" {
-			c.ComputationRaw = strings.TrimSpace(v)
-			c.pathRefs = append(c.pathRefs, pathFieldRef{kind: EdgeComputation, raw: c.ComputationRaw, line: e.KeyLine})
-		} else {
-			*diags = append(*diags, Diagnostic{
-				Code:     CodeNonStringField,
-				Severity: SeverityWarning,
-				Path:     c.Path,
-				Line:     e.KeyLine,
-				Message:  fmt.Sprintf("computation holds a path or URI; it reads as %s", e.Value.TypeName()),
-			})
-		}
-	}
-	if e, ok := root.Lookup("parameters"); ok && !e.Value.IsEmpty() {
-		for _, item := range e.Value.AsItems() {
-			if item.Kind != frontmatter.KindMapping {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeMissingRequiredField,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     item.Line,
-					Message:  "parameters entry must be a mapping with 'name' and 'type'",
-				})
-				continue
-			}
-			nameStr, hasName := item.Get("name").AsString()
-			typeStr, hasType := item.Get("type").AsString()
-			if !hasName || strings.TrimSpace(nameStr) == "" || !hasType || strings.TrimSpace(typeStr) == "" {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeMissingRequiredField,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     item.Line,
-					Message:  "parameters entry is missing required 'name' or 'type'",
-				})
-				continue
-			}
-			req := false
-			if reqNode := item.Get("required"); reqNode != nil && reqNode.ScalarKind == frontmatter.ScalarBool {
-				req = reqNode.BoolVal
-			}
-			c.Parameters = append(c.Parameters, Parameter{
-				Name:     strings.TrimSpace(nameStr),
-				Type:     strings.TrimSpace(typeStr),
-				Required: req,
-				Line:     item.Line,
-			})
-		}
-	}
-	if e, ok := root.Lookup("executor"); ok && !e.Value.IsEmpty() {
-		if e.Value.Kind != frontmatter.KindMapping {
-			*diags = append(*diags, Diagnostic{
-				Code:     CodeNonStringField,
-				Severity: SeverityWarning,
-				Path:     c.Path,
-				Line:     e.KeyLine,
-				Message:  fmt.Sprintf("executor must be a mapping, found %s", e.Value.TypeName()),
-			})
-		} else {
-			if re, hasRes := e.Value.Lookup("resource"); hasRes && !re.Value.IsEmpty() {
-				if v, ok := re.Value.AsString(); ok && strings.TrimSpace(v) != "" {
-					c.ExecutorResource = strings.TrimSpace(v)
-					c.pathRefs = append(c.pathRefs, pathFieldRef{kind: EdgeExecutorResource, raw: c.ExecutorResource, line: re.KeyLine})
-				} else {
-					*diags = append(*diags, Diagnostic{
-						Code:     CodeNonStringField,
-						Severity: SeverityWarning,
-						Path:     c.Path,
-						Line:     re.KeyLine,
-						Message:  fmt.Sprintf("executor.resource holds a path or URI; it reads as %s", re.Value.TypeName()),
-					})
-				}
-			}
-			if rec := e.Value.Get("receipt"); rec != nil && !rec.IsEmpty() {
-				for _, item := range rec.AsItems() {
-					if v, ok := item.AsString(); ok && strings.TrimSpace(v) != "" {
-						c.ExecutorReceipt = append(c.ExecutorReceipt, strings.TrimSpace(v))
-					}
-				}
-			}
-		}
-	}
-	if e, ok := root.Lookup("attester"); ok && !e.Value.IsEmpty() {
-		if e.Value.Kind != frontmatter.KindMapping {
-			*diags = append(*diags, Diagnostic{
-				Code:     CodeNonStringField,
-				Severity: SeverityWarning,
-				Path:     c.Path,
-				Line:     e.KeyLine,
-				Message:  fmt.Sprintf("attester must be a mapping, found %s", e.Value.TypeName()),
-			})
-		} else if re, hasRes := e.Value.Lookup("resource"); hasRes && !re.Value.IsEmpty() {
-			if v, ok := re.Value.AsString(); ok && strings.TrimSpace(v) != "" {
-				c.AttesterResource = strings.TrimSpace(v)
-				c.pathRefs = append(c.pathRefs, pathFieldRef{kind: EdgeAttesterResource, raw: c.AttesterResource, line: re.KeyLine})
-			} else {
-				*diags = append(*diags, Diagnostic{
-					Code:     CodeNonStringField,
-					Severity: SeverityWarning,
-					Path:     c.Path,
-					Line:     re.KeyLine,
-					Message:  fmt.Sprintf("attester.resource holds a path or URI; it reads as %s", re.Value.TypeName()),
-				})
-			}
-		}
-	}
 }
 
 // isValidActor checks OKF §7 actor forms: `<producer>/<version>` or `<scheme>:<id>`.

@@ -64,6 +64,10 @@ const (
 	CodeCaseCollision           = "okf/case-collision"
 	CodeAttestationIncomplete   = "okf/attestation-incomplete"
 	CodeFileTooLarge            = "okf/file-too-large"
+	CodeUnsupportedVersion      = "okf/unsupported-version"
+	CodeInvalidPolicy           = "okf/invalid-policy"
+	CodeUnknownPolicyKey        = "okf/unknown-policy-key"
+	CodeIOError                 = "okf/io-error"
 
 	CodePolicyVersionMismatch        = "policy/version-mismatch"
 	CodePolicyMissingRootField       = "policy/missing-root-field"
@@ -277,6 +281,7 @@ type Bundle struct {
 	AsOf               time.Time
 	Meta               BundleMeta
 	VersionMode        VersionMode
+	SpecVersion        SpecVersion
 	EffectivePolicy    Policy
 	Docs               []*Document
 	DocByPath          map[string]*Document
