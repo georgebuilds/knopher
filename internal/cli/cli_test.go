@@ -1861,3 +1861,75 @@ See [missing](missing.md).
 		}
 	}
 }
+
+func TestListCanonicalSupersededByAndSearchSkipBodyScanParity(t *testing.T) {
+	dir := makeFixtureBundle(t)
+	writeFixture(t, dir, "tables/dangling.md", `---
+type: BigQuery Table
+title: Dangling Legacy Orders
+status: deprecated
+superseded_by: /tables/does-not-exist.md
+---
+# Dangling
+
+Old orders note with dangling superseded_by.
+`)
+
+	// 1. list --deprecated --json uses canonical c.SupersededBy ("tables/orders.md", not raw "/tables/orders.md")
+	//    and omits dangling superseded_by targets consistently with search/show/read.
+	code, out, errOut := runCLI([]string{"knp", "--root", dir, "list", "--deprecated", "--json"}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("list --deprecated --json failed code=%d err=%q", code, errOut)
+	}
+	var lst listJSONEnvelope
+	if err := json.Unmarshal([]byte(out), &lst); err != nil {
+		t.Fatalf("invalid list JSON: %v", err)
+	}
+	if lst.Total != 2 {
+		t.Fatalf("expected 2 deprecated concepts, got %+v", lst)
+	}
+	byPath := make(map[string]listEntryJSON, len(lst.Concepts))
+	for _, c := range lst.Concepts {
+		byPath[c.Path] = c
+	}
+	if got := byPath["tables/orders-v1.md"].SupersededBy; got != "tables/orders.md" {
+		t.Errorf("list JSON tables/orders-v1.md superseded_by = %q, want canonical tables/orders.md", got)
+	}
+	if got := byPath["tables/dangling.md"].SupersededBy; got != "" {
+		t.Errorf("list JSON dangling superseded_by = %q, want empty", got)
+	}
+
+	// 2. list text mode prints canonical superseded_by=tables/orders.md (no leading slash).
+	code, textOut, errOut := runCLI([]string{"knp", "--root", dir, "list", "--deprecated"}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("list --deprecated text failed code=%d err=%q", code, errOut)
+	}
+	if !strings.Contains(textOut, "superseded_by=tables/orders.md") || strings.Contains(textOut, "superseded_by=/tables/") {
+		t.Errorf("unexpected list text superseded_by formatting:\n%s", textOut)
+	}
+
+	// 3. search (with SkipBodyScan: true) matches canonical superseded_by, snippets, and scores.
+	code, sOut, errOut := runCLI([]string{"knp", "--root", dir, "search", "orders", "--json"}, nil)
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("search --json failed code=%d err=%q", code, errOut)
+	}
+	var sEnv searchJSONEnvelope
+	if err := json.Unmarshal([]byte(sOut), &sEnv); err != nil {
+		t.Fatalf("invalid search JSON: %v", err)
+	}
+	foundV1 := false
+	for _, h := range sEnv.Results {
+		if h.Path == "tables/orders-v1.md" {
+			foundV1 = true
+			if h.SupersededBy != "tables/orders.md" {
+				t.Errorf("search hit superseded_by = %q, want tables/orders.md", h.SupersededBy)
+			}
+		}
+		if h.Path == "tables/dangling.md" && h.SupersededBy != "" {
+			t.Errorf("search dangling hit superseded_by = %q, want empty", h.SupersededBy)
+		}
+	}
+	if !foundV1 {
+		t.Fatalf("expected tables/orders-v1.md in search results: %+v", sEnv.Results)
+	}
+}

@@ -141,10 +141,7 @@ func runList(cfg globalConfig, args []string, env Env) int {
 				StaleAfter:           c.StaleAfterRaw,
 				TrustTier:            c.TrustTier,
 				VerifiedBeforeChange: c.VerifiedBeforeChange,
-				SupersededBy:         c.SupersededByRaw,
-			}
-			if c.SupersededBy != "" {
-				ent.SupersededBy = c.SupersededBy
+				SupersededBy:         c.SupersededBy,
 			}
 			if c.Generated != nil {
 				ent.GeneratedBy = c.Generated.By
@@ -257,8 +254,6 @@ func printListConceptLine(w interface{ Write([]byte) (int, error) }, c *okf.Conc
 	}
 	if c.SupersededBy != "" {
 		meta = append(meta, "superseded_by="+c.SupersededBy)
-	} else if c.SupersededByRaw != "" {
-		meta = append(meta, "superseded_by="+c.SupersededByRaw)
 	}
 	fmt.Fprintf(w, "%s%s  [%s]  %s\n", indent, c.Path, c.Type, c.DisplayTitle())
 	if c.Description != "" {

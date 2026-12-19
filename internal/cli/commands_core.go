@@ -149,8 +149,9 @@ func runSearch(cfg globalConfig, args []string, env Env) int {
 		}
 		for i, r := range specs {
 			b, err := okf.Load(r.path, okf.LoadOptions{
-				AsOf:     cfg.asOf,
-				NoPolicy: true,
+				AsOf:         cfg.asOf,
+				SkipBodyScan: true,
+				NoPolicy:     true,
 			})
 			if err != nil {
 				fmt.Fprintf(env.Err, "%s: %v\n", cfg.prog, err)
@@ -159,7 +160,10 @@ func runSearch(cfg globalConfig, args []string, env Env) int {
 			docs = append(docs, b.SearchDocuments(i)...)
 		}
 	} else {
-		b, code := loadBundle(cfg, env)
+		b, code := loadBundleWithOpts(cfg, okf.LoadOptions{
+			SkipBodyScan: true,
+			NoPolicy:     true,
+		}, env)
 		if code != ExitOK {
 			return code
 		}
