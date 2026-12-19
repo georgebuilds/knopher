@@ -736,3 +736,79 @@ func TestDedicatedIODiagnosticCodes(t *testing.T) {
 		}
 	}
 }
+
+func TestXKnopherCannotWeakenIOAndFileTooLargeRules(t *testing.T) {
+	// 1. ParsePolicy rejects off and warning for okf/io-error and okf/file-too-large without recording them.
+	for _, tc := range []struct {
+		code  string
+		level string
+	}{
+		{CodeIOError, "off"},
+		{CodeIOError, "warning"},
+		{CodeFileTooLarge, "off"},
+		{CodeFileTooLarge, "warning"},
+	} {
+		raw := "---\nokf_version: \"0.3\"\nx-knopher:\n  rules:\n    " + tc.code + ": " + tc.level + "\n---\n"
+		doc, _ := ParseDocumentBytes("index.md", []byte(raw), ParseOptions{})
+		pol, diags := ParsePolicy(doc)
+		if !hasDiag(diags, CodeInvalidPolicy, SeverityWarning, "index.md") {
+			t.Errorf("expected okf/invalid-policy for %s: %s, got %#v", tc.code, tc.level, diags)
+		}
+		if got := pol.RuleLevel(tc.code); got != RuleUnset {
+			t.Errorf("expected %s to remain unset after rejected %s override, got %q", tc.code, tc.level, got)
+		}
+	}
+
+	// 2. Explicit error level for okf/io-error and okf/file-too-large is permitted without diagnostics.
+	docErrLvl, _ := ParseDocumentBytes("index.md", []byte("---\nokf_version: \"0.3\"\nx-knopher:\n  rules:\n    okf/io-error: error\n    okf/file-too-large: error\n---\n"), ParseOptions{})
+	polErrLvl, errLvlDiags := ParsePolicy(docErrLvl)
+	if len(errLvlDiags) != 0 {
+		t.Errorf("expected 0 diagnostics when keeping io-error/file-too-large at error, got %#v", errLvlDiags)
+	}
+	if polErrLvl.RuleLevel(CodeIOError) != RuleError || polErrLvl.RuleLevel(CodeFileTooLarge) != RuleError {
+		t.Errorf("expected RuleError for io-error and file-too-large, got %+v", polErrLvl.Rules)
+	}
+
+	// 3. End-to-end Load: bundle cannot suppress or downgrade okf/file-too-large on an oversized file.
+	for _, lvl := range []string{"off", "warning"} {
+		dir := t.TempDir()
+		writeFile(t, dir, "index.md", "---\nokf_version: \"0.3\"\nx-knopher:\n  rules:\n    okf/file-too-large: "+lvl+"\n---\n")
+		writeFile(t, dir, "huge.md", "---\ntype: Note\n---\n"+strings.Repeat("x", 512)+"\n")
+		b, err := Load(dir, LoadOptions{MaxFileBytes: 256})
+		if err != nil {
+			t.Fatalf("Load(file-too-large=%s) failed: %v", lvl, err)
+		}
+		if !hasDiag(b.Diagnostics, CodeInvalidPolicy, SeverityWarning, "index.md") {
+			t.Errorf("expected okf/invalid-policy for file-too-large=%s, got %#v", lvl, b.Diagnostics)
+		}
+		if !hasDiag(b.Diagnostics, CodeFileTooLarge, SeverityError, "huge.md") {
+			t.Errorf("expected okf/file-too-large at SeverityError despite x-knopher %s attempt, got %#v", lvl, b.Diagnostics)
+		}
+	}
+
+	// 4. End-to-end Load: bundle cannot suppress or downgrade okf/io-error on an unreadable file.
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		return
+	}
+	for _, lvl := range []string{"off", "warning"} {
+		dir := t.TempDir()
+		writeFile(t, dir, "index.md", "---\nokf_version: \"0.3\"\nx-knopher:\n  rules:\n    okf/io-error: "+lvl+"\n---\n")
+		writeFile(t, dir, "secret.md", "---\ntype: Note\n---\n")
+		secretPath := filepath.Join(dir, "secret.md")
+		if err := os.Chmod(secretPath, 0o000); err != nil {
+			t.Fatalf("chmod secret.md: %v", err)
+		}
+		defer os.Chmod(secretPath, 0o644)
+
+		b, err := Load(dir, LoadOptions{})
+		if err != nil {
+			t.Fatalf("Load(io-error=%s) failed: %v", lvl, err)
+		}
+		if !hasDiag(b.Diagnostics, CodeInvalidPolicy, SeverityWarning, "index.md") {
+			t.Errorf("expected okf/invalid-policy for io-error=%s, got %#v", lvl, b.Diagnostics)
+		}
+		if !hasDiag(b.Diagnostics, CodeIOError, SeverityError, "secret.md") {
+			t.Errorf("expected okf/io-error at SeverityError despite x-knopher %s attempt, got %#v", lvl, b.Diagnostics)
+		}
+	}
+}

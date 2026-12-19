@@ -461,6 +461,10 @@ func parsePolicyFromNode(docPath string, root *frontmatter.Node) (Policy, []Diag
 					addDiag(CodeInvalidPolicy, re.KeyLine, fmt.Sprintf("x-knopher.rules cannot disable %s", re.Key))
 					continue
 				}
+				if lvl != RuleError && (re.Key == CodeIOError || re.Key == CodeFileTooLarge) {
+					addDiag(CodeInvalidPolicy, re.KeyLine, fmt.Sprintf("x-knopher.rules cannot weaken %s to %s", re.Key, lvl))
+					continue
+				}
 				p.SetRule(re.Key, lvl)
 			}
 		}
